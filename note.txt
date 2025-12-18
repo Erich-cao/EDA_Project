@@ -1,0 +1,94 @@
+final:design_15_syn.v
+cost : 635180
+max_level : 6
+num_of_luts : 35427
+num_of_pins : 174629
+\\\\\\
+final:design_1_syn.v
+cost : 98520
+max_level : 21
+num_of_luts : 3831
+num_of_pins : 19985
+\\\\\\
+final:design_9_syn.v
+cost : 25780
+max_level : 6
+num_of_luts : 1424
+num_of_pins : 7268
+\\\\\\
+final:design_18_syn.v
+cost : 22316
+max_level : 11
+num_of_luts : 1064
+num_of_pins : 5824
+\\\\\\
+final:design_20_syn.v
+cost : 164501
+max_level : 7
+num_of_luts : 8855
+num_of_pins : 44959
+\\\\\\\
+final:design_207_syn.v
+cost : 3207684
+max_level : 7
+num_of_luts : 177551
+num_of_pins : 810746
+\\\\\\\
+final:design_201_syn.v
+cost : 4074492
+max_level : 21
+num_of_luts : 158349
+num_of_pins : 828338
+\\\\\\\
+final:design_3_syn.v
+cost : 409662
+max_level : 4
+num_of_luts : 24108
+num_of_pins : 120366
+\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\
+original:design_201_syn.v
+cost : 4907738
+max_level : 18
+num_of_luts : 200266
+num_of_pins : 1102684
+\\\\\\\\\\\
+original:design_207_syn.v
+cost : 3708542
+max_level : 5
+num_of_luts : 214781
+num_of_pins : 1023780
+\\\\\\\\\\\
+original:design_15_syn.v
+cost : 1171797
+max_level : 6
+num_of_luts : 66484
+num_of_pins : 307505
+\\\\\\\\\\\
+original:design_1_syn.v
+cost : 122177
+max_level : 21
+num_of_luts : 4688
+num_of_pins : 26073
+\\\\\\\\\\\
+original:design_9_syn.v
+cost : 33315
+max_level : 6
+num_of_luts : 1871
+num_of_pins : 8992
+\\\\\\\\\\\
+original:design_18_syn.v
+cost : 31978
+max_level : 11
+num_of_luts : 1532
+num_of_pins : 8232
+\\\\\\\\\\\
+original:design_20_syn.v
+cost : 233795
+max_level : 7
+num_of_luts : 12487
+num_of_pins : 65221
+original:design_3_syn.v
+cost : 430820
+max_level : 4
+num_of_luts : 25460
+num_of_pins : 125300
