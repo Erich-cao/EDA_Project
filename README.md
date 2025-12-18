@@ -164,26 +164,8 @@
 
 ---
 
-## 常见问题
-
-### 1) `ERROR: Assert 'count_id(cell->name) == 0' failed ... add(RTLIL::Cell*)`
-
-含义：同一 module 内添加了重名 cell。
-
-常见触发原因：
-- 迭代过程中重复 emit cell
-- 最佳 cut/packInfo 未及时更新导致重复实例化
-- cell 命名未包含轮次/序号导致复用
-
-### 2) driver 不存在（drv 缺失）/ 悬空信号
-
-常见触发原因：
-- cut leaf 信号未连接、被优化掉，或包含边界输入（常量/悬空）未覆盖
-- 生成 LUT 时未对输入 SigBit 的有效性进行完整处理
-
----
-
 ## 参考
 
 - *Heuristics for Area Minimization in LUT-Based FPGA Technology Mapping*
+- *Dual-Output LUT Merging during FPGA Technology Mapping*
 - Yosys Pass / ScriptPass 机制
