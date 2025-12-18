@@ -44,4 +44,4 @@
 
 ### 1) 基本运行命令
 ```bash
-./yosys -p "read_verilog -lib pango_lib.v; synth_pango -input design_3.v"
+./yosys -p "read_verilog -lib pango_lib.v; synth_pango -input design.v"
