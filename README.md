@@ -163,7 +163,7 @@
 - 统计/评分：由 `score -before ... -after ...` 输出（如 cost、max_level、num_of_luts、num_of_pins 等），最终以竞赛官方脚本/口径为准
 
 ---
-## 逻辑验证
+## 逻辑验证（以design_20.v为例）
 ```yosys
 # ---------------------------------------------
 # synthesis using synth_pango.cc 
