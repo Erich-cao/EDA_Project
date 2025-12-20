@@ -164,6 +164,7 @@
 
 ---
 ## 逻辑验证
+```yosys
 # ---------------------------------------------
 # synthesis using synth_pango.cc 
 read_verilog -icells design_20.v
@@ -192,7 +193,6 @@ hierarchy -top design_20
 flatten 
 design -stash before_map
 
-
 # ---------------build equiv netlist----------------
 design -copy-from before_map  -as gold A:top
 design -copy-from after_map -as gate A:top
@@ -201,8 +201,7 @@ read_verilog -lib -nooverwrite +/pango/pango_lib.v
 equiv_make  -inames gold gate equiv
 equiv_simple
 #equiv_induct equiv
-equiv_status -assert equiv  
-
+equiv_status -assert equiv
 
 
 ## 参考
