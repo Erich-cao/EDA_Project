@@ -163,6 +163,47 @@
 - 统计/评分：由 `score -before ... -after ...` 输出（如 cost、max_level、num_of_luts、num_of_pins 等），最终以竞赛官方脚本/口径为准
 
 ---
+## 逻辑验证
+# ---------------------------------------------
+# synthesis using synth_pango.cc 
+read_verilog -icells design_20.v
+hierarchy  -top design_20
+flatten
+design -save before_map
+
+# using mapper to run MapperMain function
+# could replaced by synth_pango script pass
+mapper 
+check -mapped
+write_verilog  -noattr -noexpr demo_after_syn.v
+
+# ---------------------------------------------
+# using internal cell type to verify 
+# --------process gate -------
+read_verilog -icells +/pango/pango_sim.v
+hierarchy -top design_20
+flatten 
+design -stash after_map
+
+# --------process gold -------
+design -load before_map
+read_verilog -icells +/pango/pango_sim.v
+hierarchy -top design_20
+flatten 
+design -stash before_map
+
+
+# ---------------build equiv netlist----------------
+design -copy-from before_map  -as gold A:top
+design -copy-from after_map -as gate A:top
+read_verilog -lib -nooverwrite +/pango/pango_lib.v
+
+equiv_make  -inames gold gate equiv
+equiv_simple
+#equiv_induct equiv
+equiv_status -assert equiv  
+
+
 
 ## 参考
 
