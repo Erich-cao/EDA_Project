@@ -2661,7 +2661,7 @@ bool GetBest_K_dual_Cut(Cell *cell, pool<SigBit> &cut_selected) // 获得一个C
 		// => cur_depth <= cell2OptDepth[cell] - bit2height[outbit] - 1
 		//
 		// 注意：这里仍然是“单 cell 输出口径”的深度预算。
-		// 如果你的 dual-cut 需要按 dual-pair 两个输出共同预算来约束，
+		// 如果 dual-cut 需要按 dual-pair 两个输出共同预算来约束，
 		// 那应在 pair 级别做 CutFeasible 判断，而不是这里单 cell 判断。
 		depth_limit = cell2OptDepth[cell] - bit2height[outbit] - 1.0f;
 	}
@@ -4106,4 +4106,3 @@ struct SynthPangoPass : public ScriptPass { //定义一个继承自 ScriptPass �
 	}
 } SynthPangoPass;
 PRIVATE_NAMESPACE_END
-
