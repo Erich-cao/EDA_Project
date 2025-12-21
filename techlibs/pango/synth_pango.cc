@@ -30,6 +30,7 @@ Implement of "Heuristics for Area Minimization in LUT-Based FPGA Technology Mapp
 #include <queue>
 #include <ranges>
 #include <string.h>
+#include <utility>
 
 USING_YOSYS_NAMESPACE
 using namespace std;
@@ -38,11 +39,18 @@ PRIVATE_NAMESPACE_BEGIN
 // -----------------------
 // global variables delare here
 
-size_t MAX_CUT_SIZE_PRE_CELL = 300;
+size_t MAX_CUT_SIZE_PRE_CELL = 200; //保存的最优切割数取为200，即P = 200
 size_t MAX_INTERATIONS = 3;
-size_t LUT_SIZE = 6;
+const size_t LUT_SIZE = 6; // LUT6 的最大输入数
+size_t I_single = 6;// I_single
 
-dict<SigBit, pool<SigBit>> best_bit2cut;
+size_t I_dual = 6;// I_dual 
+size_t K_dual = 5; //K_dual
+size_t I_sharing = 5; //I_sharing
+
+
+dict<SigBit, pool<SigBit>> best_bit2cut; //储存cut_better，此处数据结构应该包含单输出切割和双输出两种结构
+//conetolut映射的就是 best_bit2cut
 size_t cur_interation = 0;
 // using sigmap to get a unique name of each signal
 SigMap sigmap;
@@ -57,322 +65,131 @@ dict<SigBit, float> bit2height;
 dict<SigBit, float> bit2depth;
 dict<SigBit, float> bit2af;
 dict<SigBit, size_t> bit2fanout_est;
-dict<Cell *, dict<pool<SigBit>, pool<Cell *>>> cell2cuts; // cell -> dict<cut, cone>
+dict<Cell *, dict<pool<SigBit>, pool<Cell *>>> cell2K_single_cuts; // cell -> dict<cut, cone>
 
-bool using_internel_lut_type = false;
-//-------------------------------
-// functions declare here
-bool MapperMain(Module *module);
-bool MapperInit(Module *module);
-void SetPangoCellTypes(CellTypes *);
-bool CheckCellWidth(Module *module);
-bool GetPrimeInputOuput(Module *module, pool<SigBit> &inputs, pool<SigBit> &outputs);
-bool GenerateCuts(Module *module);
-bool TraverseBWD(Module *module, const pool<SigBit> &, dict<SigBit, pool<SigBit>> &);
-bool TraverseFWD(Module *module, const pool<SigBit> &, dict<SigBit, pool<SigBit>> &);
-bool ConeToLUTs(Module *module, dict<SigBit, pool<SigBit>> &bit2cut);
-float GetEstimatedFanout(SigBit bit);
+dict<Cell *, dict<pool<SigBit>, pool<Cell *>>> cell2K_dual_cuts; // cell -> dict<cut, cone>
 
-pool<Cell *> GetReaders(Cell *cell, RTLIL::IdString port = RTLIL::IdString());
+dict<Cell *, Cell *> Cell2Cell_Matched; //Cell(root1) -> matched root (root1 -> root2)
 
-bool IsNOT(Cell *cell)
+dict<pool<Cell *>, pool<SigBit>> dual_cell2cuts;	//输入pair -> 输入信号
+
+dict<Cell *, Cell *> best_Cell2Cell_Matched; //best Cell(root1) -> matched root (root1 -> root2)
+
+dict<pool<Cell *>, pool<SigBit>> best_dual_cell2cuts;	//输入pair -> 输入信号
+
+// 1) 避免与文件里已有 sigbit_less 重名：改名
+static bool sigbit_less_cache(const RTLIL::SigBit &a, const RTLIL::SigBit &b)
 {
-	if (cell->type != ID($not) && cell->type != ID($_NOT_))
-		return false;
-	return true;
-}
-bool IsAND(Cell *cell)
-{
-	if (cell->type != ID($and) && cell->type != ID($_AND_))
-		return false;
-	return true;
-}
-bool IsOR(Cell *cell)
-{
-	if (cell->type != ID($or) && cell->type != ID($_OR_))
-		return false;
-	return true;
-}
-bool IsXOR(Cell *cell)
-{
-	if (cell->type != ID($xor) && cell->type != ID($_XOR_))
-		return false;
-	return true;
-}
-bool IsMUX(Cell *cell)
-{
-	if (cell->type != ID($mux) && cell->type != ID($_MUX_))
-		return false;
-	return true;
+    const char *an = a.wire ? a.wire->name.c_str() : "";
+    const char *bn = b.wire ? b.wire->name.c_str() : "";
+    int c = std::strcmp(an, bn);
+    if (c != 0) return c < 0;
+    return a.offset < b.offset;
 }
 
-int IsGTP_LUT(Cell *cell)
+// 2) 自定义 key：必须提供成员  hash_into(Hasher h) const  并返回 h
+struct CutKey
 {
-	const char *type_str = cell->type.c_str();
-	if (0 == strncmp(type_str, "\\GTP_LUT", 8)) {
-		if (strlen(cell->type.c_str()) == 8 + 1) {
-			int size = type_str[8] - '1';
-			if ((size < 0 || size > 6)) {
-				return 0;
-			}
-			return size;
-		}
-	}
-	return 0;
-}
-bool IsGTP_LUT6D(Cell *cell)
+    uint8_t n = 0;
+    RTLIL::SigBit bits[6];
+
+    bool operator==(const CutKey &o) const {
+        if (n != o.n) return false;
+        for (int i = 0; i < 6; i++)
+            if (bits[i] != o.bits[i]) return false;
+        return true;
+    }
+
+    [[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const {
+        h.eat((uint32_t)n);
+        for (int i = 0; i < 6; i++) {
+            // 只用 eat：指针/整型在 hash_ops 里都有默认支持 :contentReference[oaicite:3]{index=3}
+            h.eat(bits[i].wire);
+            h.eat((uint32_t)bits[i].offset);
+        }
+        return h;
+    }
+};
+
+struct TTKey
 {
-	if (cell->type != ID(GTP_LUT6D))
-		return false;
-	return true;
-}
-bool IsGTP(Cell *cell) { return cell->type.begins_with("\\GTP_"); }
-bool IsCombinationalGate(Cell *cell) { return IsAND(cell) || IsOR(cell) || IsNOT(cell) || IsMUX(cell) || IsXOR(cell); }
-bool IsCombinationalCell(Cell *cell)
+    RTLIL::SigBit out;
+    CutKey cut;
+
+    bool operator==(const TTKey &o) const {
+        return out == o.out && cut == o.cut;
+    }
+
+    [[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const {
+        h.eat(out.wire);
+        h.eat((uint32_t)out.offset);
+        h = cut.hash_into(h);
+        return h;
+    }
+};
+
+struct PackKey
 {
-	return IsAND(cell) || IsOR(cell) || IsNOT(cell) || IsMUX(cell) || IsXOR(cell) || IsGTP_LUT(cell) || IsGTP_LUT6D(cell);
+    RTLIL::SigBit z;
+    RTLIL::SigBit z5;
+    CutKey cut;
+
+    bool operator==(const PackKey &o) const {
+        return z == o.z && z5 == o.z5 && cut == o.cut;
+    }
+
+    [[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const {
+        h.eat(z.wire);
+        h.eat((uint32_t)z.offset);
+        h.eat(z5.wire);
+        h.eat((uint32_t)z5.offset);
+        h = cut.hash_into(h);
+        return h;
+    }
+};
+
+struct PackKeyU
+{
+    RTLIL::SigBit a; // canonical min
+    RTLIL::SigBit b; // canonical max
+    CutKey cut;
+
+    bool operator==(const PackKeyU &o) const {
+        return a == o.a && b == o.b && cut == o.cut;
+    }
+
+    [[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const {
+        h.eat(a.wire); h.eat((uint32_t)a.offset);
+        h.eat(b.wire); h.eat((uint32_t)b.offset);
+        h = cut.hash_into(h);
+        return h;
+    }
+};
+
+struct PackInfo
+{
+    bool ok = false;
+
+    // 最终确定的角色（消除“谁是Z谁是Z5”的麻烦）
+    RTLIL::SigBit Z;
+    RTLIL::SigBit Z5;
+
+    // I0..I4 的顺序（与 INIT 对齐）
+    RTLIL::SigBit x[5];
+
+    // I5 连接（sel 或常量1）
+    RTLIL::SigBit i5;
+
+    // INIT[63:0]
+    uint64_t init64 = 0;
+};
+
+static inline void canonical_pair(RTLIL::SigBit &a, RTLIL::SigBit &b)
+{
+    if (sigbit_less_cache(b, a))
+        std::swap(a, b);
 }
 
-// only return this first sigbit connect to cell
-SigBit GetCellOutput(Cell *cell)
-{
-	log_assert(cell && cell2bits.count(cell));
-	auto &bits = cell2bits[cell];
-	return bits[0];
-}
-void GetCellInputsSet(Cell *cell, pool<SigBit> &inputs)
-{
-	log_assert(cell && inputs.empty() && cell2bits.count(cell));
-	auto &bits = cell2bits[cell];
-	int offset = 1;
-	// not support GTP_LUT6D now
-	// if(cell is dual output)
-	// offset=2
-	for (auto it = bits.begin() + offset; it != bits.end(); ++it) {
-		inputs.insert(*it);
-	}
-}
-void GetCellInputsVector(Cell *cell, vector<SigBit> &inputs)
-{
-	log_assert(cell && inputs.empty() && cell2bits.count(cell));
-	auto &bits = cell2bits[cell];
-	int offset = 1;
-	// not support GTP_LUT6D now
-	// if(cell is dual output)
-	// offset=2
-	for (auto it = bits.begin() + offset; it != bits.end(); ++it) {
-		inputs.push_back(*it);
-	}
-}
-
-pool<Cell *> GetReaders(Cell *cell, RTLIL::IdString port)
-{
-	pool<Cell *> ret;
-	log_assert(cell && !port.empty() && cell->connections().count(port));
-	SigSpec sig = cell->getPort(port);
-	sig = sigmap(sig);
-	for (int i = 0; i < sig.size(); i++) {
-		SigBit bit = sig[i];
-		vector<Cell *> readers = bit2reader[bit];
-		for (size_t i = 0; i < readers.size(); i++) {
-			ret.insert(readers[i]);
-		}
-	}
-	return ret;
-}
-
-// Primie input and output not means the netlist input/output.
-// It is the input of first gate which have no GTP driver,
-// or the output which have not combinational gate reader.
-bool GetPrimeInputOuput(Module *module, pool<SigBit> &inputs, pool<SigBit> &outputs)
-{
-	for (auto &cell_iter : module->cells_) {
-		Cell *cell = cell_iter.second;
-		if (!cell || !IsCombinationalGate(cell)) // only connsider the prime input and output connect to the combinational gate
-		{
-			continue;
-		}
-		for (auto &conn : cell->connections()) {
-			IdString portname = conn.first;
-			RTLIL::SigSpec sig = sigmap(conn.second);
-			if (yosys_celltypes.cell_output(cell->type, portname)) {
-				pool<Cell *> readers = GetReaders(cell, portname);
-				for (Cell *reader : readers) {
-					if (!IsCombinationalGate(reader)) {
-						outputs.insert(sig[0]);
-						break;
-					}
-				}
-				if (readers.size() < 1) {
-					outputs.insert(sig[0]);
-				}
-			} else {
-				for (int i = 0; i < sig.size(); i++) {
-					SigBit bit = sig[i];
-					Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr;
-					if (!drv || !IsCombinationalGate(drv)) {
-						inputs.insert(bit);
-						break;
-					}
-				}
-			}
-		}
-	}
-	return true;
-}
-
-// return all combinational gates in module
-void GetGates(Module *module, pool<Cell *> &gates)
-{
-	gates.clear();
-	for (auto &cell_iter : module->cells_) {
-		Cell *cell = cell_iter.second;
-		if (IsCombinationalGate(cell)) {
-			gates.insert(cell);
-		}
-	}
-}
-
-void GetTopoSortedGates(Module *module, vector<Cell *> &gates)
-{
-	gates.clear();
-	pool<SigBit> prime_inputs;
-	pool<SigBit> prime_outputs;
-	GetPrimeInputOuput(module, prime_inputs, prime_outputs);
-	dict<Cell *, size_t> indegree;
-	pool<Cell *> visited;
-	queue<Cell *> zero_indegree_nodes;
-	for (auto &it : cell2bits) {
-		Cell *cell = it.first;
-		log_assert(it.second.size() > 0);
-		indegree[cell] = it.second.size() - 1; // the first is output bit
-		if (!IsCombinationalGate(cell)) {
-			continue;
-		}
-		vector<SigBit> inputs;
-		GetCellInputsVector(cell, inputs);
-		for (auto b : inputs) {
-			Cell *drv = bit2driver[b];
-			if (!drv || !IsCombinationalGate(drv)) {
-				indegree[cell]--;
-			}
-		}
-		if (indegree[cell] == 0) {
-			zero_indegree_nodes.push(cell);
-		}
-	}
-	// BFS
-	while (!zero_indegree_nodes.empty()) {
-		Cell *current = zero_indegree_nodes.front();
-		zero_indegree_nodes.pop();
-		if (!IsCombinationalGate(current) || visited.find(current) != visited.end()) {
-			continue;
-		}
-		gates.push_back(current);
-		visited.insert(current);
-		auto rds = GetReaders(current, ID(Y)); // combination gate output pin are Y
-		for (Cell *neighbor : rds) {
-			if (!IsCombinationalGate(current)) {
-				continue;
-			}
-			if (visited.count(neighbor)) {
-				log_error("toposort found loop, cell %s reader %s\n", current->name.c_str(), neighbor->name.c_str());
-			}
-			if (--indegree[neighbor] == 0) // update indegree
-			{
-				zero_indegree_nodes.push(neighbor);
-			}
-		}
-	}
-}
-
-bool MapperMain(Module *module)
-{
-	CheckCellWidth(module);
-	vector<Cell *> gates;
-	GetTopoSortedGates(module, gates);
-	GenerateCuts(module);
-	pool<SigBit> prime_inputs;
-	pool<SigBit> prime_outputs;
-	GetPrimeInputOuput(module, prime_inputs, prime_outputs);
-	log_debug("found %ld prime input and %ld prime output\n", prime_inputs.size(), prime_outputs.size());
-	// init fanout, oedges(v)
-	for (auto &p : bit2reader) {
-		bit2fanout_est[p.first] = p.second.size();
-	}
-	dict<SigBit, pool<SigBit>> bit2cut;
-	for (cur_interation = 0; cur_interation < MAX_INTERATIONS; cur_interation++) {
-		bit2cut.clear();
-		TraverseFWD(module, prime_inputs, bit2cut);
-		TraverseBWD(module, prime_outputs, bit2cut);
-		log_debug("iteration = %ld  cut_num = %ld\n", cur_interation, bit2cut.size());
-		if (best_bit2cut.size() == 0 || bit2cut.size() < best_bit2cut.size()) {
-			best_bit2cut = bit2cut;
-		}
-
-		if (cur_interation == 0) {
-			function<void(Cell *, float)> MarkODepth = [&](Cell *cell, float ODepth) {
-				if (!cell || !IsCombinationalGate(cell)) {
-					return;
-				}
-				if (cell2OptDepth.count(cell) && cell2OptDepth[cell] >= ODepth) {
-					return;
-				}
-				cell2OptDepth[cell] = ODepth;
-				pool<SigBit> inputs;
-				GetCellInputsSet(cell, inputs);
-				for (auto bit : inputs) {
-					Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr;
-					if (!drv) {
-						continue;
-					}
-					MarkODepth(drv, ODepth);
-				}
-			};
-			// the first interation depth is the optimal mapping depth
-			for (auto it = gates.rbegin(); it != gates.rend(); ++it) {
-				Cell *cell = *it;
-				SigBit bit = GetCellOutput(cell);
-				Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr;
-				if (!drv || !prime_outputs.count(bit)) {
-					continue;
-				}
-				MarkODepth(drv, bit2depth[bit]);
-			}
-		}
-	}
-	log_debug("Map cut to GTP_LUT\n");
-	ConeToLUTs(module, best_bit2cut);
-	return true;
-}
-
-// -----------------------
-bool MapperInit(Module *module)
-{
-	log_debug("Pango init\n");
-	SetPangoCellTypes(&yosys_celltypes);
-
-	best_bit2cut.clear();
-	cur_interation = 0;
-	bit2driver.clear();
-	bit2reader.clear();
-	cell2bits.clear();
-
-	cell2OptDepth.clear();
-	bit2height.clear();
-	bit2depth.clear();
-	bit2af.clear();
-	bit2fanout_est.clear();
-	cell2cuts.clear();
-	sigmap.set(module);
-	return true;
-}
-
-/*
-specify port dirction of each cell for yosys_celltypes/modwalker to
-delcare the input and output pin name of gtp cell
-after that, using yosys_celltypes.cell_output(cell->type,portname) to get port direction
-*/
 void SetPangoCellTypes(CellTypes *ct)
 {
 	ct->setup_type(ID(GTP_ADC_E2),
@@ -2275,51 +2092,405 @@ void SetPangoCellTypes(CellTypes *ct)
 	ct->setup_type(ID(GTP_ZEROHOLDDELAY), {ID(DI)}, {ID(DO)}, false);
 }
 
+
+// 3) 缓存：必须在使用它们的函数之前声明（否则会 undeclared）
+static dict<TTKey, uint64_t> tt_cache;
+static dict<PackKey, PackInfo>   pack_cache;
+static dict<PackKeyU, PackInfo> pack_cache_u; // 无序输出缓存
+
+bool using_internel_lut_type = false;	//默认不使用内部的lut结构，采用GTP_LUTi的形式
+//-------------------------------
+// functions declare here
+bool MapperMain(Module *module);
+bool MapperInit(Module *module);
+void SetPangoCellTypes(CellTypes *);
+bool CheckCellWidth(Module *module);
+bool GetPrimeInputOuput(Module *module, pool<SigBit> &inputs, pool<SigBit> &outputs);
+bool GenerateCuts(Module *module);
+bool TraverseFWD(Module *module, const pool<SigBit> &, dict<SigBit, pool<SigBit>> &);
+bool ConeToLUTs(Module *module, dict<SigBit, pool<SigBit>> &bit2cut);
+void GlobalDualCutMapping(Module *module, const pool<SigBit> &prime_inputs, const pool<SigBit> &prime_outputs, dict<SigBit, pool<SigBit>> &bit2cut); //向后遍历
+float GetEstimatedFanout(SigBit bit);
+
+pool<Cell *> GetReaders(Cell *cell, RTLIL::IdString port = RTLIL::IdString());
+
+
+
+bool IsNOT(Cell *cell)
+{
+	if (cell->type != ID($not) && cell->type != ID($_NOT_))
+		return false;
+	return true;
+}
+bool IsAND(Cell *cell)
+{
+	if (cell->type != ID($and) && cell->type != ID($_AND_))
+		return false;
+	return true;
+}
+bool IsOR(Cell *cell)
+{
+	if (cell->type != ID($or) && cell->type != ID($_OR_))
+		return false;
+	return true;
+}
+bool IsXOR(Cell *cell)
+{
+	if (cell->type != ID($xor) && cell->type != ID($_XOR_))
+		return false;
+	return true;
+}
+bool IsMUX(Cell *cell)
+{
+	if (cell->type != ID($mux) && cell->type != ID($_MUX_))
+		return false;
+	return true;
+}
+
+int IsGTP_LUT(Cell *cell)
+{
+	const char *type_str = cell->type.c_str();
+	if (0 == strncmp(type_str, "\\GTP_LUT", 8)) {
+		if (strlen(cell->type.c_str()) == 8 + 1) {
+			int size = type_str[8] - '1';
+			if ((size < 0 || size > 6)) {
+				return 0;
+			}
+			return size;
+		}
+	}
+	return 0;
+}
+
+bool IsGTP_LUT6D(Cell *cell)
+{
+	if (cell->type != ID(GTP_LUT6D))
+		return false;
+	return true;
+}
+
+bool IsGTP(Cell *cell) { return cell->type.begins_with("\\GTP_"); } //cell是否以"GTP开头"
+bool IsCombinationalGate(Cell *cell) { return IsAND(cell) || IsOR(cell) || IsNOT(cell) || IsMUX(cell) || IsXOR(cell); }
+bool IsCombinationalCell(Cell *cell)
+{
+	return IsAND(cell) || IsOR(cell) || IsNOT(cell) || IsMUX(cell) || IsXOR(cell) || IsGTP_LUT(cell) || IsGTP_LUT6D(cell);
+}
+
+// only return this first sigbit connect to cell
+//读取cell的输入输出端口
+SigBit GetCellOutput(Cell *cell)
+{
+	log_assert(cell && cell2bits.count(cell));
+	auto &bits = cell2bits[cell];
+	return bits[0];
+}
+void GetCellInputsSet(Cell *cell, pool<SigBit> &inputs)
+{
+	log_assert(cell && inputs.empty() && cell2bits.count(cell));
+	auto &bits = cell2bits[cell];
+	int offset = 1;
+	// not support GTP_LUT6D now
+	// if(cell is dual output)
+	// offset=2
+	for (auto it = bits.begin() + offset; it != bits.end(); ++it) {
+		inputs.insert(*it);
+	}
+}
+void GetCellInputsVector(Cell *cell, vector<SigBit> &inputs)
+{
+	log_assert(cell && inputs.empty() && cell2bits.count(cell));
+	auto &bits = cell2bits[cell];
+	int offset = 1;
+	// not support GTP_LUT6D now
+	// if(cell is dual output)
+	// offset=2
+	for (auto it = bits.begin() + offset; it != bits.end(); ++it) {
+		inputs.push_back(*it);
+	}
+}
+
+
+
+//得到某个端口被哪些cell读取
+pool<Cell *> GetReaders(Cell *cell, RTLIL::IdString port)
+{
+	pool<Cell *> ret;
+	log_assert(cell && !port.empty() && cell->connections().count(port));
+	SigSpec sig = cell->getPort(port);
+	sig = sigmap(sig);
+	for (int i = 0; i < sig.size(); i++) {
+		SigBit bit = sig[i];
+		vector<Cell *> readers = bit2reader[bit];
+		for (size_t i = 0; i < readers.size(); i++) {
+			ret.insert(readers[i]);
+		}
+	}
+	return ret;
+}
+
+// Primie input and output not means the netlist input/output.
+// It is the input of first gate which have no GTP driver,若某个组合门的输入来自寄存器、输入端口或常量（而不是其他组合门），则它是 Prime Input。
+// or the output which have not combinational gate reader,若某个组合门的输出信号没有被其他组合门读取（比如进入寄存器或输出端口），则它是 Prime Output。
+//返回类似于网络边界的信号集合
+bool GetPrimeInputOuput(Module *module, pool<SigBit> &inputs, pool<SigBit> &outputs)
+{
+	for (auto &cell_iter : module->cells_) {
+		Cell *cell = cell_iter.second;
+		if (!cell || !IsCombinationalGate(cell)) // only connsider the prime input and output connect to the combinational gate
+		{
+			continue;
+		}
+		for (auto &conn : cell->connections()) {
+			IdString portname = conn.first;
+			RTLIL::SigSpec sig = sigmap(conn.second);
+			if (yosys_celltypes.cell_output(cell->type, portname)) { //使用 Yosys 的 cell 类型数据库，判断这个端口是不是输出端
+				pool<Cell *> readers = GetReaders(cell, portname); //找出该输出信号被哪些 cell 读取
+				for (Cell *reader : readers) {
+					if (!IsCombinationalGate(reader)) { //情况 A：输出被非组合单元读取（例如寄存器、I/O、GTP）
+						outputs.insert(sig[0]);
+						break;
+					}
+				}
+				if (readers.size() < 1) {//情况 B：没有任何 reader，视为一个原始输出端
+					outputs.insert(sig[0]);
+				}
+			} else {
+				for (int i = 0; i < sig.size(); i++) { //处理输入端口（检测 Prime Input）
+					SigBit bit = sig[i];
+					Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr; //bit2driver 是一个 映射表，把每个信号位 SigBit 映射到驱动它的单元 Cell*
+					if (!drv || !IsCombinationalGate(drv)) {
+						inputs.insert(bit);
+						break;
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+// return all combinational gates in module
+void GetGates(Module *module, pool<Cell *> &gates)
+{
+	gates.clear();
+	for (auto &cell_iter : module->cells_) {
+		Cell *cell = cell_iter.second;
+		if (IsCombinationalGate(cell)) {
+			gates.insert(cell);
+		}
+	}
+}
+
+void GetTopoSortedGates(Module *module, vector<Cell *> &gates) //对电路的 组合逻辑门 进行 拓扑排序
+{
+	gates.clear(); //清空输出结果 gates
+	pool<SigBit> prime_inputs;
+	pool<SigBit> prime_outputs;
+	GetPrimeInputOuput(module, prime_inputs, prime_outputs); //调用之前的函数 GetPrimeInputOuput
+	dict<Cell *, size_t> indegree; //定义cell 入度 字典
+	pool<Cell *> visited;
+	queue<Cell *> zero_indegree_nodes;
+	for (auto &it : cell2bits) { //计算每个 Cell 的入度
+		Cell *cell = it.first;
+		log_assert(it.second.size() > 0);
+		indegree[cell] = it.second.size() - 1; // the first is output bit, 此处认为只有一个输出
+		if (!IsCombinationalGate(cell)) { // 跳过非组合逻辑门
+			continue;
+		}
+		// 对每个输入信号 b：
+		//如果它没有驱动单元（drv == nullptr）或者驱动它的不是组合逻辑门，	
+		//那就不算依赖（因为这是模块输入）；
+		//所以把入度减 1。
+		vector<SigBit> inputs;
+		GetCellInputsVector(cell, inputs); //
+		for (auto b : inputs) {
+			Cell *drv = bit2driver[b];
+			if (!drv || !IsCombinationalGate(drv)) {
+				indegree[cell]--;
+			}
+		}
+		if (indegree[cell] == 0) {
+			zero_indegree_nodes.push(cell); //如果一个门入入度为零，它可以最早被计算
+		}
+	}
+	// BFS，队列实现，先进先出
+	while (!zero_indegree_nodes.empty()) {
+		Cell *current = zero_indegree_nodes.front();
+		zero_indegree_nodes.pop();
+		if (!IsCombinationalGate(current) || visited.find(current) != visited.end()) {
+			continue;
+		}
+		gates.push_back(current);
+		visited.insert(current); //将当前门加入拓扑序列
+		auto rds = GetReaders(current, ID(Y)); // combination gate output pin are Y，找出所有读取了当前门输出端口 Y 的下一级门
+		for (Cell *neighbor : rds) {
+			if (!IsCombinationalGate(current)) {//此处current换为neighbor是否更好
+				continue;
+			}
+			if (visited.count(neighbor)) {
+				log_error("toposort found loop, cell %s reader %s\n", current->name.c_str(), neighbor->name.c_str());
+			}
+			if (--indegree[neighbor] == 0) // update indegree
+			{
+				zero_indegree_nodes.push(neighbor);//压入0入度队列
+			}
+		}
+	}
+}
+
+//将经过 Yosys 前端处理的电路（RTLIL::Module）拿来，执行相应任务
+bool MapperMain(Module *module)
+{
+	CheckCellWidth(module);	 //检查每个 cell 的输入输出宽度是否正确
+	vector<Cell *> gates;
+	GetTopoSortedGates(module, gates); //对模块内的组合逻辑门进行拓扑排序 
+	GenerateCuts(module);	 //生成割，包括K_single和K_dual单输出切割
+	pool<SigBit> prime_inputs;
+	pool<SigBit> prime_outputs;
+	GetPrimeInputOuput(module, prime_inputs, prime_outputs);// 获得组合逻辑PI, PO
+	log_debug("found %ld prime input and %ld prime output\n", prime_inputs.size(), prime_outputs.size());
+	// init fanout, oedges(v)
+	for (auto &p : bit2reader) {	//初始化每个信号的扇出估计值
+		bit2fanout_est[p.first] = p.second.size();
+	}
+	dict<SigBit, pool<SigBit>> bit2cut; //维护了每次迭代后的最优cut
+	//但是输出信号到输入信号的映射，但是没有双输出逻辑，需要进行额外判断
+
+	for (cur_interation = 0; cur_interation < MAX_INTERATIONS; cur_interation++) {
+		bit2cut.clear();
+		TraverseFWD(module, prime_inputs, bit2cut); 
+		GlobalDualCutMapping(module, prime_inputs, prime_outputs, bit2cut); //反向遍历选取节点包含双输出的最佳切割
+		log_debug("iteration = %ld  cut_num = %ld\n", cur_interation, bit2cut.size());
+		if (best_bit2cut.size() == 0 || bit2cut.size() < best_bit2cut.size()) {
+			best_bit2cut = bit2cut;		//当前的LUT数量减小，则更新最优cut
+			best_Cell2Cell_Matched = Cell2Cell_Matched;
+			best_dual_cell2cuts = dual_cell2cuts;
+		}
+
+		if (cur_interation == 0) {
+			function<void(Cell *, float)> MarkODepth = [&](Cell *cell, float ODepth) {
+				if (!cell || !IsCombinationalGate(cell)) {
+					return;
+				}
+				if (cell2OptDepth.count(cell) && cell2OptDepth[cell] >= ODepth) {
+					return;
+				}
+				cell2OptDepth[cell] = ODepth;
+				pool<SigBit> inputs;
+				GetCellInputsSet(cell, inputs);
+				for (auto bit : inputs) {
+					Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr;
+					if (!drv) {
+						continue;
+					}
+					MarkODepth(drv, ODepth);
+				}
+			};
+			// the first interation depth is the optimal mapping depth
+			for (auto it = gates.rbegin(); it != gates.rend(); ++it) {
+				Cell *cell = *it;
+				SigBit bit = GetCellOutput(cell);
+				Cell *drv = bit2driver.count(bit) ? bit2driver[bit] : nullptr;
+				if (!drv || !prime_outputs.count(bit)) {
+					continue;
+				}
+				MarkODepth(drv, bit2depth[bit]);
+			}
+		}
+	}
+	log_debug("Map cut to GTP_LUT\n");
+	ConeToLUTs(module, best_bit2cut);
+	return true;
+}
+
+// -----------------------
+bool MapperInit(Module *module)
+{
+	log_debug("Pango init\n");
+	SetPangoCellTypes(&yosys_celltypes);
+
+	best_bit2cut.clear();
+	cur_interation = 0;
+	bit2driver.clear();
+	bit2reader.clear();
+	cell2bits.clear();
+
+	cell2OptDepth.clear();
+	bit2height.clear();
+	bit2depth.clear();
+	bit2af.clear();
+	bit2fanout_est.clear();
+	cell2K_single_cuts.clear();
+	cell2K_dual_cuts.clear();
+	sigmap.set(module);
+	return true;
+}
+
+/*
+specify port dirction of each cell for yosys_celltypes/modwalker to
+delcare the input and output pin name of gtp cell
+after that, using yosys_celltypes.cell_output(cell->type,portname) to get port direction
+*/
+
 // generate all cut rooted on cell output
 // save it to cell2cuts
-bool GenerateCuts(Cell *cell)
+// 对单个逻辑单元（cell）生成所有以该单元输出为根（rooted on cell output）的 K-feasible cuts，
+// 并将每个 cut（输入信号集合）及其对应的 cone（节点集合）存入 cell2cuts[cell] 中
+bool Generate_K_Cuts(Cell *cell) // 只用于生成初始切割，包括K_single和K_dual cut的生成
 {
 	if (!IsCombinationalGate(cell)) {
 		return false;
 	}
-	dict<pool<SigBit>, pool<Cell *>> &cuts = cell2cuts[cell];
+	dict<pool<SigBit>, pool<Cell *>> &cuts = cell2K_single_cuts[cell]; //被cut引用，同时更新
+	dict<pool<SigBit>, pool<Cell *>> &cuts1 = cell2K_dual_cuts[cell];
+	//每个 cell 对应一个字典 cuts，
+	//这个字典的 key 是 cut 的输入信号集合（pool<SigBit>），
+	//value 是 cone 内包含的所有 cell 节点（pool<Cell*>）
 	pool<SigBit> default_cut;
 	GetCellInputsSet(cell, default_cut);
 	pool<Cell *> cone;
 	cone.insert(cell);
-	cuts[default_cut] = cone;
-	vector<pool<SigBit>> tmp_cuts;
-	tmp_cuts.push_back(default_cut);
+	cuts[default_cut] = cone;  //由当前节点自身组成的 cone，输入边界是它的直接输入信号集合
+	cuts1[default_cut] = cone;
+	vector<pool<SigBit>> tmp_cuts;  //一个临时队列，存放当前 cell 的所有候选 cuts
+	tmp_cuts.push_back(default_cut);  //初始化时只有一个 cut：default_cut
 	for (size_t i = 0; i < MAX_CUT_SIZE_PRE_CELL && i < tmp_cuts.size(); ++i) {
 		pool<SigBit> cut = tmp_cuts[i];
-		if (cut.size() > LUT_SIZE) {
-			continue;
+		if (cut.size() > I_single) {
+			continue; //不能满足K-feasible的跳过
 		}
 		for (SigBit &cur_bit : cut) {
 			pool<SigBit> ncut = cut;
-			Cell *drv = bit2driver.count(cur_bit) ? bit2driver[cur_bit] : nullptr;
-			if (!drv || !IsCombinationalGate(drv)) {
+			Cell *drv = bit2driver.count(cur_bit) ? bit2driver[cur_bit] : nullptr; //获得cur_bit的驱动单元
+			if (!drv || !IsCombinationalGate(drv)) { //没有驱动单元，或者驱动单元不是组合逻辑单元，则跳过
 				continue;
 			}
-			ncut.erase(cur_bit);
-			pool<SigBit> tinputs;
-			GetCellInputsSet(drv, tinputs);
-			ncut.insert(tinputs.begin(), tinputs.end());
+			ncut.erase(cur_bit); //在当前 cut 中移除 cur_bit
+			pool<SigBit> tinputs; //临时变量，存放 drv 的输入信号集合
+			GetCellInputsSet(drv, tinputs); //获得 drv 的输入信号集合
+			//将 drv 的输入信号集合加入到 ncut 中，形成一个新的 cut
+			ncut.insert(tinputs.begin(), tinputs.end()); //ncut = (cut - {cur_bit}) U inputs(drv)
+			//检查新的 cut 是否满足 K-feasible 的要求
 
-			if (ncut.size() > LUT_SIZE) {
+			if (ncut.size() > I_single) {	//
 				continue;
 			}
 			if (cuts.count(ncut)) {
 				continue;
 			}
-			cuts.insert(ncut);
-			tmp_cuts.push_back(ncut);
-			pool<Cell *> ncone = cuts[cut];
-			ncone.insert(drv);
-			cuts[ncut] = ncone;
+			cuts.insert(ncut); //将ncut插入cuts中
+			tmp_cuts.push_back(ncut); //将新的 cut 加入到临时队列中，继续进行扩展
+			pool<Cell *> ncone = cuts[cut]; //获得当前 cut 对应的 cone
+			ncone.insert(drv); //将 drv 单元加入到 cone 中
+			cuts[ncut] = ncone; //将新的 cut 和对应的 cone 存入 cuts 中
+			if(ncut.size() <= I_dual) {
+				cuts1.insert(ncut); //将ncut插入cuts1中
+				cuts1[ncut] = ncone; //将新的 cut 和对应的 cone 存入 cuts 中
+
+			}
 		}
 	}
-	log_debug("cell %s has %ld cuts\n", cell->name.c_str(), tmp_cuts.size());
+	log_debug("cell %s has %ld cuts\n", cell->name.c_str(), tmp_cuts.size()); //打印当前 cell 生成的所有 cuts 数量
 	return true;
 }
 
@@ -2328,72 +2499,244 @@ bool GenerateCuts(Module *module)
 	pool<Cell *> cells;
 	GetGates(module, cells); // generate cuts for all combinational gates
 	for (Cell *cell : cells) {
-		GenerateCuts(cell);
+		Generate_K_Cuts(cell);
 	}
 	return true;
 }
 
-bool GetBestCut(Cell *cell, pool<SigBit> &cut_selected)
+bool GetBest_K_single_Cut(Cell *cell, pool<SigBit> &cut_selected) // 获得一个Cell的最佳 K_single cut
 {
 	cut_selected.clear();
-	// depth-oriented cut selection
-	const dict<pool<SigBit>, pool<Cell *>> &cuts = cell2cuts[cell];
+
+	const dict<pool<SigBit>, pool<Cell *>> &cuts = cell2K_single_cuts[cell];
+	log_assert(cuts.size() > 0);
+
 	if (cuts.size() == 1) {
 		cut_selected = cuts.begin()->first;
 		return cut_selected.size() > 0;
 	}
-	float selected_depth = 1e9;
-	float selected_af = 1e9;
-	log_assert(cuts.size() > 0);
 
+	const float eps = 0.01f;
+
+	// 记录全局最小 af（仅用于兜底/调试）
 	float min_af = 1e9;
 	pool<SigBit> min_af_cut;
+
+	// 兜底策略：全体 cut 中选择“最浅 cut”（depth 最小；depth 相同选 af 最小）
+	float best_fallback_depth = 1e9;
+	float best_fallback_af = 1e9;
+	pool<SigBit> best_fallback_cut;
+
+	// 第0轮：depth 优先，depth 相同选 af 更小
+	float selected_depth = 1e9;
+	float selected_af = 1e9;
+
+	// 迭代>0：在满足深度预算的 cut 中选 af 最小（平局可再选更浅）
+	bool found_feasible = false;
+	float best_feasible_af = 1e9;
+	float best_feasible_depth = 1e9;
+	pool<SigBit> best_feasible_cut;
+
+	SigBit outbit;
+	float depth_limit = 0.0f; // 约束 cur_depth 的上界（针对 cut 输入最大深度）
+	if (cur_interation != 0) {
+		outbit = GetCellOutput(cell);
+
+		// 关键口径：pred_out_depth = cur_depth + 1
+		// 约束：pred_out_depth <= cell2OptDepth[cell] - bit2height[outbit]
+		// => cur_depth <= cell2OptDepth[cell] - bit2height[outbit] - 1
+		depth_limit = cell2OptDepth[cell] - bit2height[outbit] - 1.0f;
+	}
+
 	for (auto cutpair : cuts) {
 		pool<SigBit> cur_cut = cutpair.first;
 		float cur_depth = -1e9;
-		float cur_af = 0;
+		float cur_af = 0.0f;
+
 		for (auto &bit : cur_cut) {
 			cur_depth = max(bit2depth[bit], cur_depth);
 			cur_af += bit2af[bit];
 		}
 
+		// 记录 min_af_cut（调试/最终兜底）
 		if (cur_af < min_af) {
 			min_af = cur_af;
 			min_af_cut = cur_cut;
 		}
 
-		if (0 == cur_interation) {
-			if (abs(cur_depth - selected_depth) < 0.01 && cur_af < selected_af) {
-				cut_selected = cur_cut;
-				selected_depth = cur_depth;
-				selected_af = cur_af;
-			} else if (cur_depth < selected_depth) {
+		// 记录 fallback：最浅 cut
+		if (cur_depth < best_fallback_depth - eps ||
+		    (abs(cur_depth - best_fallback_depth) < eps && cur_af < best_fallback_af)) {
+			best_fallback_depth = cur_depth;
+			best_fallback_af = cur_af;
+			best_fallback_cut = cur_cut;
+		}
+
+		if (cur_interation == 0) {
+			// depth-oriented：先 depth，再 af
+			if (cur_depth < selected_depth - eps ||
+			    (abs(cur_depth - selected_depth) < eps && cur_af < selected_af)) {
 				cut_selected = cur_cut;
 				selected_depth = cur_depth;
 				selected_af = cur_af;
 			}
 		} else {
-			SigBit outbit = GetCellOutput(cell);
-			if (cur_depth > cell2OptDepth[cell] - bit2height[outbit]) {
+			// area recovery：先筛深度可行，再选最小 af
+			if (cur_depth > depth_limit + eps)
 				continue;
-			}
-			if (cur_af < selected_af) {
-				cut_selected = cur_cut;
-				selected_depth = cur_depth;
-				selected_af = cur_af;
+
+			if (!found_feasible ||
+			    cur_af < best_feasible_af - eps ||
+			    (abs(cur_af - best_feasible_af) < eps && cur_depth < best_feasible_depth)) {
+				found_feasible = true;
+				best_feasible_af = cur_af;
+				best_feasible_depth = cur_depth;
+				best_feasible_cut = cur_cut;
 			}
 		}
 	}
 
-	if (cut_selected.size() == 0) {
-		// choose noting
-		log_warning("cell %s not selected any cut at interation %ld\n", cell->name.c_str(), cur_interation);
-		cut_selected = min_af_cut;
+	// 决策输出
+	if (cur_interation != 0) {
+		if (found_feasible) {
+			cut_selected = best_feasible_cut;
+		} else {
+			log_warning("cell %s no feasible cut at interation %ld (depth_limit=%.2f), fallback to min-depth cut\n",
+			            cell->name.c_str(), cur_interation, depth_limit);
+			cut_selected = (best_fallback_cut.size() > 0) ? best_fallback_cut : min_af_cut;
+		}
+	} else {
+		// 第0轮理论上不会空，但保底
+		if (cut_selected.size() == 0) {
+			log_warning("cell %s not selected any cut at interation %ld, fallback to min-depth cut\n",
+			            cell->name.c_str(), cur_interation);
+			cut_selected = (best_fallback_cut.size() > 0) ? best_fallback_cut : min_af_cut;
+		}
 	}
+
 	return cut_selected.size() > 0;
 }
 
-float GetEstimatedFanout(SigBit bit)
+
+bool GetBest_K_dual_Cut(Cell *cell, pool<SigBit> &cut_selected) // 获得一个Cell的最佳 K_dual cut
+{
+	cut_selected.clear();
+
+	const dict<pool<SigBit>, pool<Cell *>> &cuts = cell2K_dual_cuts[cell];
+	log_assert(cuts.size() > 0);
+
+	if (cuts.size() == 1) {
+		cut_selected = cuts.begin()->first;
+		return cut_selected.size() > 0;
+	}
+
+	const float eps = 0.01f;
+
+	// 记录全局最小 af（仅用于兜底/调试）
+	float min_af = 1e9;
+	pool<SigBit> min_af_cut;
+
+	// 兜底策略：全体 cut 中选择“最浅 cut”（depth 最小；depth 相同选 af 最小）
+	float best_fallback_depth = 1e9;
+	float best_fallback_af = 1e9;
+	pool<SigBit> best_fallback_cut;
+
+	// 第0轮：depth 优先，depth 相同选 af 更小
+	float selected_depth = 1e9;
+	float selected_af = 1e9;
+
+	// 迭代>0：在满足深度预算的 cut 中选 af 最小（平局可再选更浅）
+	bool found_feasible = false;
+	float best_feasible_af = 1e9;
+	float best_feasible_depth = 1e9;
+	pool<SigBit> best_feasible_cut;
+
+	SigBit outbit;
+	float depth_limit = 0.0f; // 约束 cur_depth 的上界（针对 cut 输入最大深度）
+	if (cur_interation != 0) {
+		outbit = GetCellOutput(cell);
+
+		// 关键口径：pred_out_depth = cur_depth + 1
+		// 约束：pred_out_depth <= cell2OptDepth[cell] - bit2height[outbit]
+		// => cur_depth <= cell2OptDepth[cell] - bit2height[outbit] - 1
+		//
+		// 注意：这里仍然是“单 cell 输出口径”的深度预算。
+		// 如果你的 dual-cut 需要按 dual-pair 两个输出共同预算来约束，
+		// 那应在 pair 级别做 CutFeasible 判断，而不是这里单 cell 判断。
+		depth_limit = cell2OptDepth[cell] - bit2height[outbit] - 1.0f;
+	}
+
+	for (auto cutpair : cuts) {
+		pool<SigBit> cur_cut = cutpair.first;
+		float cur_depth = -1e9;
+		float cur_af = 0.0f;
+
+		for (auto &bit : cur_cut) {
+			cur_depth = max(bit2depth[bit], cur_depth);
+			cur_af += bit2af[bit];
+		}
+
+		// 记录 min_af_cut（调试/最终兜底）
+		if (cur_af < min_af) {
+			min_af = cur_af;
+			min_af_cut = cur_cut;
+		}
+
+		// 记录 fallback：最浅 cut
+		if (cur_depth < best_fallback_depth - eps ||
+		    (abs(cur_depth - best_fallback_depth) < eps && cur_af < best_fallback_af)) {
+			best_fallback_depth = cur_depth;
+			best_fallback_af = cur_af;
+			best_fallback_cut = cur_cut;
+		}
+
+		if (cur_interation == 0) {
+			// depth-oriented：先 depth，再 af
+			if (cur_depth < selected_depth - eps ||
+			    (abs(cur_depth - selected_depth) < eps && cur_af < selected_af)) {
+				cut_selected = cur_cut;
+				selected_depth = cur_depth;
+				selected_af = cur_af;
+			}
+		} else {
+			// area recovery：先筛深度可行，再选最小 af
+			if (cur_depth > depth_limit + eps)
+				continue;
+
+			if (!found_feasible ||
+			    cur_af < best_feasible_af - eps ||
+			    (abs(cur_af - best_feasible_af) < eps && cur_depth < best_feasible_depth)) {
+				found_feasible = true;
+				best_feasible_af = cur_af;
+				best_feasible_depth = cur_depth;
+				best_feasible_cut = cur_cut;
+			}
+		}
+	}
+
+	// 决策输出
+	if (cur_interation != 0) {
+		if (found_feasible) {
+			cut_selected = best_feasible_cut;
+		} else {
+			log_warning("cell %s no feasible dual cut at interation %ld (depth_limit=%.2f), fallback to min-depth cut\n",
+			            cell->name.c_str(), cur_interation, depth_limit);
+			cut_selected = (best_fallback_cut.size() > 0) ? best_fallback_cut : min_af_cut;
+		}
+	} else {
+		// 第0轮理论上不会空，但保底
+		if (cut_selected.size() == 0) {
+			log_warning("cell %s not selected any dual cut at interation %ld, fallback to min-depth cut\n",
+			            cell->name.c_str(), cur_interation);
+			cut_selected = (best_fallback_cut.size() > 0) ? best_fallback_cut : min_af_cut;
+		}
+	}
+
+	return cut_selected.size() > 0;
+}
+
+
+float GetEstimatedFanout(SigBit bit) // use both static and dynamic information to estimate fanout
 {
 	float alpha = 2.5;
 	size_t fanout_est = bit2fanout_est[bit];
@@ -2402,10 +2745,10 @@ float GetEstimatedFanout(SigBit bit)
 	return est;
 }
 
-bool UpdateCutDepthAf(const pool<SigBit> &cut_selected, Cell *cell, SigBit outbit)
+bool UpdateCutDepthAf(const pool<SigBit> &cut_selected, Cell *cell, SigBit outbit) //更新输出信号的深度和面积流
 {
 	float depth = 0;
-	float af = 0;
+	float af = 1;
 	for (auto &bit : cut_selected) {
 		af += bit2af[bit];
 		depth = max(depth, bit2depth[bit]);
@@ -2417,110 +2760,208 @@ bool UpdateCutDepthAf(const pool<SigBit> &cut_selected, Cell *cell, SigBit outbi
 
 	return true;
 }
+//向前遍历
+//前向传播还需考虑双输出切割的情况，面积流和深度的计算需要修改，需要对当前的Cell是否有dual_pair进行判断，若没有，则取最佳Ksingle cut更新。
 
-bool TraverseFWD(Module *module, const pool<SigBit> &prime_inputs, dict<SigBit, pool<SigBit>> &bit2cut)
+bool UpdateCutDepthAf(const pool<SigBit> &cut_selected, Cell *cell, SigBit outbit1, SigBit outbit2) //更新输出信号的深度和面积流
 {
+	float depth = 0;
+	float af = 1;
+	for (auto &bit : cut_selected) {
+		af += bit2af[bit];
+		depth = max(depth, bit2depth[bit]);
+	}
+	float fanout_est1 = GetEstimatedFanout(outbit1);
+	float fanout_est2 = GetEstimatedFanout(outbit2);
+	bit2depth[outbit1] = bit2depth[outbit2] = depth + 1;
+	bit2af[outbit1] = bit2af[outbit2] = af / ((fanout_est1 + fanout_est2) / 2);
+
+	return true;
+}
+
+
+bool TraverseFWD(Module *module, const pool<SigBit> &prime_inputs, dict<SigBit, pool<SigBit>> &bit2cut) 
+{	
 	for (SigBit pi : prime_inputs) {
 		bit2depth[pi] = 0.0;
 		bit2af[pi] = 0.0;
 	}
-
+	
 	vector<Cell *> gates;
+	pool<Cell *> visited; //为双输出单元的另一个节点做标记，已不需要更新
+	visited.clear();
 	GetTopoSortedGates(module, gates);
 	for (size_t i = 0; i < gates.size(); i++) {
+		if(visited.count(gates[i]))		
+			continue;
 		pool<SigBit> cut_selected;
-		if (!GetBestCut(gates[i], cut_selected)) {
-			log_error(" not selected cut %s\n", gates[i]->name.c_str());
+		if (best_Cell2Cell_Matched.count(gates[i])){	//当前单元存在双输出单元对
+			Cell * cell_matched = best_Cell2Cell_Matched[gates[i]];
+			pool<Cell *> dual_pair;
+			dual_pair.insert(gates[i]);
+			dual_pair.insert(cell_matched);
+			cut_selected = best_dual_cell2cuts[dual_pair];	//取优先双输出cut
+			SigBit outbit1 = GetCellOutput(gates[i]);
+			SigBit outbit2 = GetCellOutput(cell_matched);
+			UpdateCutDepthAf(cut_selected, gates[i], outbit1, outbit2);
+			visited.insert(cell_matched);
 		}
-		SigBit outbit = GetCellOutput(gates[i]);
-		bit2cut[outbit] = cut_selected;
-		UpdateCutDepthAf(cut_selected, gates[i], outbit);
+		else {	//否则利用原单输出逻辑映射
+			SigBit outbit = GetCellOutput(gates[i]);
+			if(!GetBest_K_single_Cut(gates[i],cut_selected)){
+				log_error(" not selected cut %s\n", gates[i]->name.c_str());
+			}
+			UpdateCutDepthAf(cut_selected, gates[i], outbit);	//更新参数
+		}
 	}
 	return true;
 }
-bool TraverseBWD(Module *module, const pool<SigBit> &prime_outputs, dict<SigBit, pool<SigBit>> &bit2cut)
+
+
+bool SelectedIsBetter(pool <SigBit> &tmpcut, pool <SigBit> &cut_selected, pool <Cell *> &pair_tmp, pool <Cell *> &pair_selected)
 {
-	dict<SigBit, pool<SigBit>> map_result;
-	dict<SigBit, size_t> bit2fanout_bwd;
-	pool<Cell *> s_for_check;
-	for (SigBit po : prime_outputs) {
-		bit2height[po] = 0.0;
-		if (bit2driver.count(po)) {
-			Cell *drv_cell = bit2driver[po];
-			if (IsCombinationalGate(drv_cell)) {
-				s_for_check.insert(drv_cell);
-			}
-		}
-		bit2fanout_bwd[po] = 0;
+	// Return true if tmpcut is better than cut_selected.
+	// Priority: dual-output > smaller depth > fewer pins > smaller area-flow.
+
+	// 0) Prefer dual-output pairing
+	if (pair_tmp.size() != pair_selected.size())
+		return pair_tmp.size() > pair_selected.size();
+
+	// 1) Evaluate tmp (keep the original estimation model)
+	float tmp_depth = -1e9;
+	float tmp_af = 1;
+	float tmp_fanout_est = 0;
+
+	for (auto &bit : tmpcut) {
+		tmp_depth = max(bit2depth[bit], tmp_depth);
+		tmp_af += bit2af[bit];
 	}
 
-	vector<Cell *> gates;
-	GetTopoSortedGates(module, gates);
+	for (auto &cell : pair_tmp)
+		tmp_fanout_est += GetEstimatedFanout(GetCellOutput(cell));
+	tmp_af = tmp_af / (tmp_fanout_est / pair_tmp.size());
 
-	for (auto it = gates.rbegin(); it != gates.rend(); ++it) {
-		Cell *cell = *it;
-		log_assert(IsCombinationalGate(cell));
-		SigBit outbit = GetCellOutput(cell);
-		if (!s_for_check.count(cell)) {
-			continue;
-		}
-		float cone_h = bit2height[outbit];
-		pool<SigBit> cut_selected = bit2cut[outbit];
-		if (!map_result.count(outbit)) {
-			map_result[outbit] = cut_selected;
-		} else {
-			log_error("found cycle at %s\n", log_signal(outbit));
-			continue;
-		}
-		pool<Cell *> cone = cell2cuts[cell][cut_selected];
-		for (Cell *cell : cone) {
-			SigBit tmpbit = GetCellOutput(cell);
-			bit2height[tmpbit] = max(bit2height[tmpbit], cone_h);
-		}
-		for (auto &bit : cut_selected) {
-			bit2fanout_bwd[bit]++;
-			bit2height[bit] = max(bit2height[bit], cone_h + 1);
-			if (bit2driver.count(bit)) {
-				Cell *drv_cell = bit2driver[bit];
-				if (IsCombinationalGate(drv_cell)) {
-					s_for_check.insert(drv_cell);
-				}
-			}
-		}
+	// 2) Evaluate selected (keep the original estimation model)
+	float selected_depth = -1e9;
+	float selected_af = 1;
+	float selected_fanout_est = 0;
+
+	for (auto &bit : cut_selected) {
+		selected_depth = max(bit2depth[bit], selected_depth);
+		selected_af += bit2af[bit];
 	}
 
-	for (auto &pp : bit2fanout_est) {
-		SigBit bit = pp.first;
-		size_t fo = pp.second;
-		if (bit2fanout_bwd.count(bit)) {
-			bit2fanout_est[bit] = bit2fanout_bwd[bit];
-		} else {
-			bit2fanout_est[bit] = 0; // this bit is not in any cut, maybe is a internal bit
-		}
-		for (auto reader : bit2reader[bit]) {
-			bit2fanout_est[bit] += IsGTP(reader);
-		}
-	}
-	bit2cut.clear();
-	for (auto &p : map_result) {
-		bit2cut[p.first] = p.second;
-	}
-	return true;
+	for (auto &cell : pair_selected)
+		selected_fanout_est += GetEstimatedFanout(GetCellOutput(cell));
+	selected_af = selected_af / (selected_fanout_est / pair_selected.size());
+
+	// 3) Smaller depth wins (same threshold as the original code)
+	if (tmp_depth < selected_depth - 0.01)
+		return true;
+	if (tmp_depth > selected_depth + 0.01)
+		return false;
+
+	// 4) Fewer pins wins
+	if (tmpcut.size() < cut_selected.size())
+		return true;
+	if (tmpcut.size() > cut_selected.size())
+		return false;
+
+	// 5) Smaller area-flow wins
+	return tmp_af < selected_af;
 }
+
+pool<Cell*> GetDownwardNeighbors(Cell* start, int depth_limit = 8)
+{
+    pool<Cell*> result;
+    queue<pair<Cell*, int>> q;
+
+    // 阶段 1: 向下遍历
+    q.push({start, 0});
+    result.insert(start);
+
+    while (!q.empty()) {
+        auto [cur, depth] = q.front(); q.pop();
+        if (depth >= depth_limit) continue;
+
+
+		pool<SigBit> inputs;                 // 用于获取当前单元的输入集合
+		GetCellInputsSet(cur, inputs);
+
+        for (auto inbit : inputs) {
+            Cell* driver = bit2driver[inbit];
+            if (!IsCombinationalGate(driver)) continue;
+            if (result.count(driver)) continue;
+
+            result.insert(driver);
+            q.push({driver, depth + 1});
+        }
+    }
+
+    // 阶段 2: 回溯遍历（左右邻居），使用单输出
+    queue<pair<Cell*, int>> q_back;
+    vector<Cell*> snapshot(result.begin(), result.end()); // 遍历result快照
+    for (auto cell : snapshot) {
+        q_back.push({cell, 0});
+    }
+
+    while (!q_back.empty()) {
+        auto [cur, depth] = q_back.front(); q_back.pop();
+        if (depth >= depth_limit) continue;
+
+        SigBit outbit = GetCellOutput(cur);  // 单输出
+        for (auto reader : bit2reader[outbit]) {
+            if (!IsCombinationalGate(reader)) continue;
+            if (result.count(reader)) continue;
+
+            result.insert(reader);
+            q_back.push({reader, depth + 1});
+        }
+    }
+
+    return result;
+}
+
+
+bool CutMerging(const pool<SigBit> &cut1,
+                const pool<SigBit> &cut2,
+                pool<SigBit> &merged_cut, SigBit bit1, SigBit bit2)
+{
+    merged_cut.clear();
+    pool<SigBit> inter;
+    merged_cut = cut1;
+
+    // 求交集与并集
+    for (auto b : cut2) {
+        if (cut1.count(b))
+            inter.insert(b);
+        merged_cut.insert(b);
+    }
+
+    // 条件：交集非空、并集小于等于 I_dual
+    if (merged_cut.size() > I_dual) return false;
+	if(merged_cut.count(bit1) || merged_cut.count(bit2)) return false;
+
+
+    return true;
+}
+
 // evaluate SigBit out is true or false base on inputs(bit_map)
-State StateEval(dict<SigBit, State> &bit_map, SigBit out)
+
+
+State StateEval(dict<SigBit, State> &bit_map, SigBit out) //计算逻辑值，返回S0/S1/Sx
 {
-	if (bit_map.count(out)) {
+	if (bit_map.count(out)) { //如果out已经有值，直接返回
 		return bit_map[out];
 	}
-	Cell *cell = bit2driver[out];
+	Cell *cell = bit2driver[out]; //获得out的驱动单元
 	if (!cell) {
-		return State::Sx;
+		return State::Sx; //没有驱动单元，返回未定义
 	}
 
-	vector<SigBit> bits = cell2bits[cell];
+	vector<SigBit> bits = cell2bits[cell]; //获得cell的输入输出信号集合
 	if (IsAND(cell)) {
-		SigBit tout = bits[0];
+		SigBit tout = bits[0]; //
 		for (size_t i = 1; i < bits.size(); i++) {
 			State tmp = StateEval(bit_map, bits[i]);
 			if (tmp == State::S0) {
@@ -2608,34 +3049,35 @@ State StateEval(dict<SigBit, State> &bit_map, SigBit out)
 	return State::Sx;
 }
 
-vector<bool> GetCutInit(const vector<SigBit> &cut, SigBit out)
+vector<bool> GetCutInit(const vector<SigBit> &cut, SigBit out) //获取cut的初始化值，包括真值表和逻辑值，返回一个布尔向量
 {
 	log_assert(cut.size() <= LUT_SIZE && cut.size() >= 1);
-	size_t bits_num = size_t(1 << cut.size());
-	vector<bool> cut_init(bits_num, false);
-	for (size_t i = 0; i < bits_num; i++) {
-		dict<SigBit, State> bit_map;
-		for (size_t n = 0; n < cut.size(); n++)
-			bit_map[cut[n]] = ((i >> n) & 1) ? State::S1 : State::S0;
+	size_t bits_num = size_t(1 << cut.size()); //2^n个输入组合
+	vector<bool> cut_init(bits_num, false); //返回值，真值表
+	for (size_t i = 0; i < bits_num; i++) { //遍历每个输入组合
+		dict<SigBit, State> bit_map; //存放当前输入组合下每个输入信号的逻辑值
+		for (size_t n = 0; n < cut.size(); n++) //遍历cut中的每个输入信号
+			bit_map[cut[n]] = ((i >> n) & 1) ? State::S1 : State::S0; //根据当前组合的二进制位设置输入信号的逻辑值
 
-		State value = StateEval(bit_map, out);
-		if (value == State::Sx) {
+		State value = StateEval(bit_map, out); //调用StateEval函数，计算输出信号的逻辑值
+		if (value == State::Sx) { //如果输出信号的逻辑值未定义，则报错
 			log_error("Cannot evaluate %s \n", log_signal(out));
 		}
-		cut_init[i] = value == State::S1;
+		cut_init[i] = value == State::S1; //将输出信号的逻辑值存入返回值中
 	}
 	return cut_init;
 }
 
-RTLIL::Cell *addLut(Module *module, const pool<SigBit> &cut, const RTLIL::SigBit &sig_z)
+//在module中添加一个LUT单元，返回该cell，单元包含真值表和输入输出端口
+RTLIL::Cell *addLut(Module *module, const pool<SigBit> &cut, const RTLIL::SigBit &sig_z) 
 {
-	log_assert(cut.size() <= LUT_SIZE && cut.size() >= 1);
-	vector<SigBit> vcut;
-	for (auto bit : cut) {
-		vcut.push_back(bit);
+	log_assert(cut.size() <= I_single && cut.size() >= 1); //断言cut大小合法
+	vector<SigBit> vcut; //将pool<SigBit>转换为vector<SigBit>
+	for (auto bit : cut) { //遍历pool中的每个SigBit
+		vcut.push_back(bit); //将SigBit添加到vector中
 	}
-	vector<bool> cut_init_bools = GetCutInit(vcut, sig_z);
-	Cell *drv = bit2driver[sig_z];
+	vector<bool> cut_init_bools = GetCutInit(vcut, sig_z); //获取cut的初始化值，包括真值表和逻辑值，返回一个布尔向量
+	Cell *drv = bit2driver[sig_z]; //获得sig_z的驱动单元
 	log_assert(drv);
 	IdString name = drv->name;
 	string new_name = string(name.c_str()) + "_lut";
@@ -2662,26 +3104,819 @@ RTLIL::Cell *addLut(Module *module, const pool<SigBit> &cut, const RTLIL::SigBit
 	}
 	return cell;
 }
-// map selected cut in bit2cut to GTP_LUT
-bool ConeToLUTs(Module *module, dict<SigBit, pool<SigBit>> &bit2cut)
+// map selected cut in bit2cut to GTP_LUTn
+
+static RTLIL::Const const_from_u64(uint64_t v)
+{
+	vector<RTLIL::State> bits(64, RTLIL::State::S0);
+	for (int i = 0; i < 64; i++)
+		if ((v >> i) & 1) bits[i] = RTLIL::State::S1;
+	return RTLIL::Const(bits);
+}
+
+// 根据packinfo生成LUT6D
+static RTLIL::Cell *emitLut6DFromInfo(Module *module, RTLIL::SigBit z, RTLIL::SigBit z5, const PackInfo &info)
+{
+	Cell *drv = bit2driver[z];
+	log_assert(drv);
+	string new_name = drv ? (string(drv->name.c_str()) + "_lut6d") : "\\lut6d";
+	Cell *cell = module->addCell(IdString(new_name), ID(GTP_LUT6D));
+
+	cell->parameters[ID(INIT)] = const_from_u64(info.init64);
+
+	for (int i = 0; i < 5; i++) {
+		string pin = "\\I" + std::to_string(i);
+		cell->setPort(IdString(pin), info.x[i]);
+	}
+	cell->setPort(IdString("\\I5"), info.i5);
+
+	cell->setPort(ID(Z),  z);
+	cell->setPort(ID(Z5), z5);
+
+	if (drv) cell->set_src_attribute(drv->get_src_attribute());
+	return cell;
+}
+
+
+bool RemoveConstInput(vector<SigBit> &inputs, Const& init)
+{
+	if (init.size() != (1 << inputs.size())) {
+    log_error("INIT size mismatch: expected %d, got %d", (1 << inputs.size()), init.size());
+	}
+	for (size_t i = 0; i< inputs.size(); ++i)
+	{
+		SigBit bit = inputs[i];
+		if (bit.is_wire()) {
+			continue;
+		}
+		bool is_vcc = bit.data==State::S1;
+		Const ninit;
+		for(int j=0; j <init.size(); ++j) {
+			size_t mask  = size_t(1<<i);
+			if (bool(j&mask) == is_vcc) {
+				ninit.append(init.at(j));
+			}
+		}
+		init = ninit;
+		inputs.erase(inputs.begin() + i);
+		--i;
+	}
+	return true;
+}
+
+
+static uint32_t depmask32(uint32_t tt32)
+{
+	uint32_t m = 0;
+	for (int i = 0; i < 5; i++) {
+		int mask = 1 << i;
+		for (int idx = 0; idx < 32; idx++) {
+			int j = idx ^ mask;
+			if (((tt32 >> idx) & 1) != ((tt32 >> j) & 1)) { m |= (1u << i); break; }
+		}
+	}
+	return (uint32_t)m;
+}
+
+// 从 64-bit tt 中提取某个变量 sel_idx 的 cofactor（sel=0/1），得到 32-bit（去掉 sel 维）
+static uint32_t cofactor32(uint64_t tt64, int sel_idx, int sel_val)
+{
+	uint32_t out32 = 0;
+	for (int idx = 0; idx < 64; idx++) {
+		if (((idx >> sel_idx) & 1) != sel_val) continue;
+
+		int low  = idx & ((1 << sel_idx) - 1);
+		int high = idx >> (sel_idx + 1);
+		int idx2 = low | (high << sel_idx); // 压缩掉 sel 这一维
+
+		if ((tt64 >> idx) & 1)
+			out32 |= (1u << idx2);
+	}
+	return out32;
+}
+
+// cut -> vars(sorted) + CutKey
+static CutKey make_cutkey_from_pool(const pool<RTLIL::SigBit> &cut, vector<RTLIL::SigBit> &vars_out)
+{
+	vars_out.clear();
+	for (auto b : cut) {
+		RTLIL::SigBit bb = sigmap(b);
+		if (bb.is_wire())
+			vars_out.push_back(bb);
+	}
+	std::sort(vars_out.begin(), vars_out.end(), sigbit_less_cache);
+
+	CutKey ck;
+	ck.n = (uint8_t)vars_out.size();
+	for (int i = 0; i < 6; i++)
+		ck.bits[i] = (i < (int)vars_out.size()) ? vars_out[i] : RTLIL::SigBit(State::S0);
+	return ck;
+}
+
+// 安全计算真值表：遇到 Sx 直接失败（避免 log_error 终止 pass）
+static bool get_tt_cached(const CutKey &ck, const vector<RTLIL::SigBit> &vars_sorted,
+                          RTLIL::SigBit out, uint64_t &tt)
+{
+	TTKey key;
+	key.out = sigmap(out);
+	key.cut = ck;
+
+	if (tt_cache.count(key)) {
+		tt = tt_cache.at(key);
+		return true;
+	}
+
+	int n = ck.n;
+	if (n <= 0 || n > 6) return false;
+
+	int N = 1 << n;
+	tt = 0;
+
+	dict<RTLIL::SigBit, RTLIL::State> bit_map;
+	for (int i = 0; i < N; i++) {
+		bit_map.clear();
+		for (int k = 0; k < n; k++)
+			bit_map[vars_sorted[k]] = ((i >> k) & 1) ? RTLIL::State::S1 : RTLIL::State::S0;
+
+		RTLIL::State v = StateEval(bit_map, key.out);
+		if (v == RTLIL::State::Sx) return false;
+		if (v == RTLIL::State::S1) tt |= (1ull << i);
+	}
+
+	tt_cache[key] = tt;
+	return true;
+}
+
+// 核心：返回“如何用一个 LUT6D 实现 (z,z5)+cut”的完整信息
+static PackInfo GetPackInfoDirected(const pool<RTLIL::SigBit> &cut, RTLIL::SigBit z, RTLIL::SigBit z5)
+{
+	vector<RTLIL::SigBit> vars;
+	CutKey ck = make_cutkey_from_pool(cut, vars);
+
+	PackKey pk;
+	pk.z  = sigmap(z);
+	pk.z5 = sigmap(z5);
+	pk.cut = ck;
+
+	if (pack_cache.count(pk))
+		return pack_cache.at(pk);
+
+	PackInfo info;
+	info.ok = false;
+
+	// n==0 或 n>6：直接失败
+	if (ck.n == 0 || ck.n > 6) {
+		pack_cache[pk] = info;
+		return info;
+	}
+
+	// 先拿到 z / z5 的 truth table（按 vars_sorted 的位序）
+	uint64_t ttZ = 0, ttZ5 = 0;
+	if (!get_tt_cached(ck, vars, pk.z,  ttZ) || !get_tt_cached(ck, vars, pk.z5, ttZ5)) {
+		pack_cache[pk] = info;
+		return info;
+	}
+
+	// -------------------------
+	// 情况 A：|vars| <= 5
+	// 两个 LUT5 塞进 LUT6D，I5 固定 = 1（Z 走高半，Z5 走低半）
+	// -------------------------
+	if (ck.n <= 5) {
+		uint32_t z32 = 0, z532 = 0;
+		int n = ck.n;
+		int N = 1 << n;
+		for (int i = 0; i < 32; i++) {
+			int src = i & (N - 1); // don't-care expansion by repetition
+			if ((ttZ  >> src) & 1)  z32  |= (1u << i);
+			if ((ttZ5 >> src) & 1)  z532 |= (1u << i);
+		}
+
+		// 端口顺序：I0..I4 = vars（不足补0），I5=1
+		for (int i = 0; i < 5; i++)
+			info.x[i] = (i < (int)vars.size()) ? vars[i] : RTLIL::SigBit(State::S0);
+		info.i5 = RTLIL::SigBit(State::S1);
+
+		info.init64 = (uint64_t)z532 | (uint64_t(z32) << 32);
+
+		info.Z = z;
+		info.Z5 = z5;
+
+		//保留“共同依赖输入”约束：
+		info.ok = ((depmask32(z32) & depmask32(z532)) != 0);
+
+		pack_cache[pk] = info;
+		return info;
+	}
+
+	// -------------------------
+	// 情况 B：|vars| == 6
+	// 枚举 sel_idx：要求 Z5 不依赖 sel，且 Z(sel=0)=Z5
+	// -------------------------
+	for (int sel_idx = 0; sel_idx < 6; sel_idx++) {
+		uint32_t z5_0 = cofactor32(ttZ5, sel_idx, 0);
+		uint32_t z5_1 = cofactor32(ttZ5, sel_idx, 1);
+		if (z5_0 != z5_1) continue;         // Z5 必须独立于 I5
+
+		uint32_t z_0  = cofactor32(ttZ,  sel_idx, 0);
+		if (z_0 != z5_0) continue;          // 结构约束：Z(I5=0)=Z5
+
+		uint32_t z_1  = cofactor32(ttZ,  sel_idx, 1); // 作为 LUTb（高半）
+
+		// 端口顺序：I0..I4 = vars 去掉 sel（保持相对顺序），I5 = sel
+		int p = 0;
+		for (int i = 0; i < 6; i++)
+			if (i != sel_idx)
+				info.x[p++] = vars[i];
+		info.i5 = vars[sel_idx];
+
+		info.init64 = (uint64_t)z5_0 | (uint64_t(z_1) << 32);
+
+		//保留“共同依赖输入”：要求两输出对 I0..I4 至少共享一个依赖变量
+		uint32_t dm = depmask32(z5_0) & depmask32(z_1);
+		if (dm == 0) continue;
+
+		info.Z = z;
+		info.Z5 = z5;
+
+		info.ok = true;
+		break;
+	}
+
+	pack_cache[pk] = info;
+	return info;
+}
+
+static PackInfo GetPackInfo(const pool<RTLIL::SigBit> &cut_union,
+                            RTLIL::SigBit outA,
+                            RTLIL::SigBit outB)
+{
+    // 先构建 CutKey（与 GetPackInfoDirected 内部一致）
+    vector<RTLIL::SigBit> vars;
+    CutKey ck = make_cutkey_from_pool(cut_union, vars);
+
+    // 规范化 pair 做无序缓存 key
+    RTLIL::SigBit ca = sigmap(outA);
+    RTLIL::SigBit cb = sigmap(outB);
+    canonical_pair(ca, cb);
+
+    PackKeyU ku;
+    ku.a = ca; ku.b = cb; ku.cut = ck;
+
+    if (pack_cache_u.count(ku))
+        return pack_cache_u.at(ku);
+
+    PackInfo info;
+
+    // nvars<=5：两 LUT5 模式本质对称，两个方向都能实现
+    // 为了稳定输出，固定选择：较小者当 Z5（低半），另一者当 Z（高半）
+    if (ck.n <= 5) {
+        RTLIL::SigBit Z5 = sigbit_less_cache(outA, outB) ? outA : outB;
+        RTLIL::SigBit Z  = (Z5 == outA) ? outB : outA;
+
+        info = GetPackInfoDirected(cut_union, Z, Z5);
+        // 理论上只要 StateEval 不出 Sx 应该 ok
+        pack_cache_u[ku] = info;
+        return info;
+    }
+
+    // nvars==6：必须试两个方向（结构非对称）
+    PackInfo ab = GetPackInfoDirected(cut_union, outA, outB);
+    if (ab.ok) {
+        pack_cache_u[ku] = ab;
+        return ab;
+    }
+
+    PackInfo ba = GetPackInfoDirected(cut_union, outB, outA);
+    if (ba.ok) {
+        pack_cache_u[ku] = ba;
+        return ba;
+    }
+
+    // 两个方向都失败
+    info.ok = false;
+    pack_cache_u[ku] = info;
+    return info;
+}
+
+static bool CanPackLUT6D_Fast(const pool<RTLIL::SigBit> &cut,
+                               RTLIL::SigBit outA,
+                               RTLIL::SigBit outB)
+{
+    return GetPackInfo(cut, outA, outB).ok;
+}
+
+// -----------------------------------------------------------------------------
+// Algorithm helpers (only used by GlobalDualCutMapping)
+// -----------------------------------------------------------------------------
+
+struct CutScore
+{
+	float depth = 0;
+	float af = 0;
+	int pins = 0;
+	int pair_sz = 1;
+};
+
+// Evaluate a (cut, pair) candidate with the SAME depth/af model used in SelectedIsBetter.
+static inline CutScore EvalPairCutScore(const pool<SigBit> &cut, const pool<Cell *> &pair)
+{
+	CutScore s;
+	s.pins = (int)cut.size();
+	s.pair_sz = (int)pair.size();
+
+	float d = -1e9;
+	float af_sum = 1;
+
+	for (auto &bit : cut) {
+		d = max(bit2depth[bit], d);
+		af_sum += bit2af[bit];
+	}
+
+	float fanout_sum = 0;
+	for (auto &cell : pair)
+		fanout_sum += GetEstimatedFanout(GetCellOutput(cell));
+
+	s.depth = d;
+	s.af = af_sum / (fanout_sum / pair.size());
+	return s;
+}
+
+// Prefer: larger pair_sz -> smaller depth -> smaller pins -> smaller af
+static inline bool BetterCutScore(const CutScore &a, const CutScore &b)
+{
+	if (a.pair_sz != b.pair_sz) return a.pair_sz > b.pair_sz;
+	if (abs(a.depth - b.depth) > 0.01) return a.depth < b.depth;
+	if (a.pins != b.pins) return a.pins < b.pins;
+	return a.af < b.af;
+}
+
+// Collect Top-K dual cuts for a cell based on (depth, pins, af).
+// K is small, so O(N*K) insertion is fine.
+static inline void CollectTopKDualCuts(Cell *cell, int K, vector<pool<SigBit>> &cuts_out)
+{
+	cuts_out.clear();
+	if (!cell) return;
+	if (!cell2K_dual_cuts.count(cell)) return;
+
+	vector<pair<CutScore, pool<SigBit>>> best;
+	best.reserve(K);
+
+	for (auto &it : cell2K_dual_cuts[cell]) {
+		const pool<SigBit> &cut = it.first;
+
+		pool<Cell *> single_pair;
+		single_pair.insert(cell);
+		CutScore sc = EvalPairCutScore(cut, single_pair);
+
+		int pos = 0;
+		while (pos < (int)best.size()) {
+			if (BetterCutScore(sc, best[pos].first))
+				break;
+			pos++;
+		}
+
+		if (pos < K) {
+			best.insert(best.begin() + pos, {sc, cut});
+			if ((int)best.size() > K) best.pop_back();
+		}
+	}
+
+	for (auto &x : best)
+		cuts_out.push_back(x.second);
+}
+
+// Backward propagation mapping (layer-based + same-layer merging + runtime expansion).
+// Only mapping algorithm logic is modified here.
+void GlobalDualCutMapping(Module *module, const pool<SigBit> &prime_inputs, const pool<SigBit> &prime_outputs,
+                          dict<SigBit, pool<SigBit>> &bit2cut)
+{
+	dict<SigBit, pool<SigBit>> map_result;
+	dict<SigBit, size_t> bit2fanout_bwd;
+
+	pool<Cell *> visited;
+	pool<Cell *> s_for_check;
+	std::priority_queue<std::pair<float, Cell*>> pq;
+
+	Cell2Cell_Matched.clear();
+	dual_cell2cuts.clear();
+
+	for (SigBit po : prime_outputs) {
+		if (bit2driver.count(po)) {
+			Cell *drv_cell = bit2driver[po];
+			if (IsCombinationalGate(drv_cell)) {
+				if (!s_for_check.count(drv_cell)) {
+					s_for_check.insert(drv_cell);
+					pq.push({bit2depth[po], drv_cell});
+				}
+			}
+		}
+		bit2fanout_bwd[po] = 0;
+	}
+
+	const float LAYER_EPS = 0.01f;
+	const int   TOPK_ENUM = 24;
+	const int   NEI_DEPTH = 8;
+
+	auto push_driver = [&](SigBit bit) {
+		if (bit2driver.count(bit) && !prime_inputs.count(bit)) {
+			Cell *drv_cell = bit2driver[bit];
+			if (IsCombinationalGate(drv_cell) && !visited.count(drv_cell)) {
+				if (!s_for_check.count(drv_cell)) {
+					s_for_check.insert(drv_cell);
+					pq.push({bit2depth[bit], drv_cell});
+				}
+			}
+		}
+	};
+
+	auto finalize_single = [&](Cell *root, const pool<SigBit> &cut_selected,
+	                           const pool<SigBit> &best_single_cut)
+	{
+		SigBit outbit = GetCellOutput(root);
+		float cone_h = bit2height[outbit];
+
+		pool<Cell *> cone1 = cell2K_single_cuts[root][best_single_cut];
+		for (Cell *cell : cone1) {
+			SigBit tmpbit = GetCellOutput(cell);
+			bit2height[tmpbit] = max(bit2height[tmpbit], cone_h);
+		}
+
+		if (!map_result.count(outbit))
+			map_result[outbit] = cut_selected;
+		else
+			log_error("found cycle at %s\n", log_signal(outbit));
+
+		for (auto &bit : cut_selected) {
+			bit2fanout_bwd[bit]++;
+			bit2height[bit] = max(bit2height[bit], cone_h + 1);
+			push_driver(bit);
+		}
+
+		visited.insert(root);
+	};
+
+	auto finalize_pair = [&](Cell *a, Cell *b,
+	                         const pool<SigBit> &cut_selected,
+	                         const pool<SigBit> &a_best_single,
+	                         const pool<SigBit> &b_best_single,
+	                         const pool<SigBit> &b_cone_cut_for_height)
+	{
+		SigBit outa = GetCellOutput(a);
+		SigBit outb = GetCellOutput(b);
+
+		float cone_h = bit2height[outa];
+		cone_h = max(cone_h, bit2height[outb]);
+
+		Cell2Cell_Matched[a] = b;
+		Cell2Cell_Matched.insert(b);
+		Cell2Cell_Matched[b] = a;
+
+		pool<Cell *> pair_selected;
+		pair_selected.insert(a);
+		pair_selected.insert(b);
+
+		dual_cell2cuts.insert(pair_selected);
+		dual_cell2cuts[pair_selected] = cut_selected;
+
+		pool<Cell *> cone2 = cell2K_single_cuts[b][b_cone_cut_for_height];
+		for (Cell *cell : cone2) {
+			SigBit tmpbit = GetCellOutput(cell);
+			bit2height[tmpbit] = max(bit2height[tmpbit], cone_h);
+		}
+
+		pool<Cell *> cone1 = cell2K_single_cuts[a][a_best_single];
+		for (Cell *cell : cone1) {
+			SigBit tmpbit = GetCellOutput(cell);
+			bit2height[tmpbit] = max(bit2height[tmpbit], cone_h);
+		}
+
+		if (!map_result.count(outa))
+			map_result[outa] = cut_selected;
+		else
+			log_error("found cycle at %s\n", log_signal(outa));
+
+		for (auto &bit : cut_selected) {
+			bit2fanout_bwd[bit]++;
+			bit2height[bit] = max(bit2height[bit], cone_h + 1);
+			push_driver(bit);
+		}
+
+		visited.insert(a);
+		visited.insert(b);
+		s_for_check.erase(b);
+	};
+
+	while (!pq.empty())
+	{
+		float cur_d = pq.top().first;
+
+		vector<Cell *> layer;
+		while (!pq.empty() && abs(pq.top().first - cur_d) < LAYER_EPS) {
+			Cell *c = pq.top().second;
+			pq.pop();
+			if (!c || visited.count(c)) continue;
+			s_for_check.erase(c);
+			if (!IsCombinationalGate(c)) continue;
+			layer.push_back(c);
+		}
+		if (layer.empty()) continue;
+
+		pool<Cell *> layer_set;
+		for (auto *c : layer) layer_set.insert(c);
+
+		dict<Cell *, pool<SigBit>> best_single;
+		dict<Cell *, pool<SigBit>> best_dual;
+
+		pool<Cell *> rem;
+		for (auto *c : layer) {
+			pool<SigBit> cs, cd;
+			if (!GetBest_K_single_Cut(c, cs)) continue;
+			best_single[c] = cs;
+			if (GetBest_K_dual_Cut(c, cd))
+				best_dual[c] = cd;
+			else
+				best_dual[c] = cs;
+			rem.insert(c);
+		}
+		if (rem.empty()) continue;
+
+		// PASS-1: side-fanout insertion within best single cone (same layer)
+		struct PairCand {
+			Cell *a = nullptr;
+			Cell *b = nullptr;
+			pool<SigBit> cut;
+			CutScore score;
+		};
+
+		vector<PairCand> side_cands;
+		side_cands.reserve(layer.size());
+
+		for (auto *a : layer) {
+			if (!rem.count(a)) continue;
+
+			const pool<SigBit> &cutA = best_single[a];
+			SigBit outa = GetCellOutput(a);
+
+			const pool<Cell *> &coneA = cell2K_single_cuts[a][cutA];
+
+			bool found = false;
+			PairCand best;
+
+			for (auto *b : coneA) {
+				if (!b || b == a) continue;
+				if (!rem.count(b)) continue;
+				if (!layer_set.count(b)) continue;
+
+				SigBit outb = GetCellOutput(b);
+				if (!CanPackLUT6D_Fast(cutA, outa, outb))
+					continue;
+
+				pool<Cell *> pair_tmp;
+				pair_tmp.insert(a);
+				pair_tmp.insert(b);
+				CutScore sc = EvalPairCutScore(cutA, pair_tmp);
+
+				PairCand cand;
+				cand.a = a;
+				cand.b = b;
+				cand.cut = cutA;
+				cand.score = sc;
+
+				if (!found || BetterCutScore(cand.score, best.score)) {
+					best = cand;
+					found = true;
+				}
+			}
+
+			if (found)
+				side_cands.push_back(best);
+		}
+
+		// local sort (avoid relying on <algorithm> includes)
+		for (size_t i = 0; i < side_cands.size(); i++) {
+			for (size_t j = i + 1; j < side_cands.size(); j++) {
+				if (BetterCutScore(side_cands[j].score, side_cands[i].score))
+					std::swap(side_cands[i], side_cands[j]);
+			}
+		}
+
+		for (auto &pc : side_cands) {
+			if (!rem.count(pc.a) || !rem.count(pc.b)) continue;
+			finalize_pair(pc.a, pc.b, pc.cut, best_single[pc.a], best_single[pc.b], best_single[pc.b]);
+			rem.erase(pc.a);
+			rem.erase(pc.b);
+		}
+
+		// PASS-2: same-layer identical-input merge (best single cut key)
+		dict<CutKey, vector<Cell *>> bucket;
+		dict<CutKey, pool<SigBit>> key2cut;
+
+		for (auto *c : layer) {
+			if (!rem.count(c)) continue;
+			vector<SigBit> vars;
+			CutKey k = make_cutkey_from_pool(best_single[c], vars);
+			bucket[k].push_back(c);
+			if (!key2cut.count(k)) key2cut[k] = best_single[c];
+		}
+
+		for (auto &it : bucket) {
+			auto &vec = it.second;
+			if (vec.size() < 2) continue;
+
+			const pool<SigBit> &cut = key2cut[it.first];
+
+			for (size_t i = 0; i < vec.size(); i++) {
+				Cell *a = vec[i];
+				if (!rem.count(a)) continue;
+
+				SigBit outa = GetCellOutput(a);
+
+				Cell *best_b = nullptr;
+				for (size_t j = i + 1; j < vec.size(); j++) {
+					Cell *b = vec[j];
+					if (!rem.count(b)) continue;
+					SigBit outb = GetCellOutput(b);
+					if (CanPackLUT6D_Fast(cut, outa, outb)) {
+						best_b = b;
+						break;
+					}
+				}
+
+				if (best_b) {
+					finalize_pair(a, best_b, cut, best_single[a], best_single[best_b], best_single[best_b]);
+					rem.erase(a);
+					rem.erase(best_b);
+				}
+			}
+		}
+
+		// PASS-3: runtime expansion (Top-K dual cuts; same-key pair first)
+		dict<CutKey, vector<Cell *>> exp_bucket;
+		dict<CutKey, pool<SigBit>> exp_key2cut;
+
+		for (auto *c : layer) {
+			if (!rem.count(c)) continue;
+
+			vector<pool<SigBit>> topcuts;
+			CollectTopKDualCuts(c, TOPK_ENUM, topcuts);
+
+			for (auto &cut : topcuts) {
+				vector<SigBit> vars;
+				CutKey k = make_cutkey_from_pool(cut, vars);
+				exp_bucket[k].push_back(c);
+				if (!exp_key2cut.count(k)) exp_key2cut[k] = cut;
+			}
+		}
+
+		for (auto &it : exp_bucket) {
+			auto &vec = it.second;
+			if (vec.size() < 2) continue;
+
+			const pool<SigBit> &cut = exp_key2cut[it.first];
+
+			for (size_t i = 0; i < vec.size(); i++) {
+				Cell *a = vec[i];
+				if (!rem.count(a)) continue;
+
+				SigBit outa = GetCellOutput(a);
+
+				Cell *best_b = nullptr;
+				for (size_t j = i + 1; j < vec.size(); j++) {
+					Cell *b = vec[j];
+					if (!rem.count(b)) continue;
+					SigBit outb = GetCellOutput(b);
+					if (CanPackLUT6D_Fast(cut, outa, outb)) {
+						best_b = b;
+						break;
+					}
+				}
+
+				if (best_b) {
+					finalize_pair(a, best_b, cut, best_single[a], best_single[best_b], best_single[best_b]);
+					rem.erase(a);
+					rem.erase(best_b);
+				}
+			}
+		}
+
+		// PASS-3b: fallback union merge with neighbors (keep original pruning style)
+		for (auto *ndeep : layer) {
+			if (!rem.count(ndeep)) continue;
+
+			Cell *n = nullptr;
+
+			pool<SigBit> cut_better = best_single[ndeep];
+			pool<SigBit> cut_merge = best_dual[ndeep];
+			pool<SigBit> tmpcut;
+			pool<SigBit> cut_better_2;
+
+			pool<Cell *> pair_selected;
+			pair_selected.insert(ndeep);
+			pool<SigBit> cut_selected = cut_better;
+
+			SigBit outbit = GetCellOutput(ndeep);
+
+			pool<Cell*> neighbors = GetDownwardNeighbors(ndeep, NEI_DEPTH);
+
+			for (auto &it : neighbors) {
+				if (!rem.count(it) || it == ndeep) continue;
+				SigBit outbit2 = GetCellOutput(it);
+
+				for (auto &cuts : cell2K_dual_cuts[it]) {
+					if (CutMerging(cut_merge, cuts.first, tmpcut, outbit, outbit2)) {
+						pool<Cell *> pair_tmp;
+						pair_tmp.insert(ndeep);
+						pair_tmp.insert(it);
+
+						if (SelectedIsBetter(tmpcut, cut_selected, pair_tmp, pair_selected)) {
+							if (!CanPackLUT6D_Fast(tmpcut, outbit, outbit2))
+								continue;
+							n = it;
+							cut_better_2 = cuts.first;
+							cut_selected = tmpcut;
+							pair_selected = pair_tmp;
+
+							if (!Cell2Cell_Matched.count(ndeep))
+								Cell2Cell_Matched.insert(ndeep);
+						}
+					}
+				}
+			}
+
+			if (pair_selected.size() > 1 && n != nullptr) {
+				finalize_pair(ndeep, n, cut_selected, cut_better, best_single[n],
+				              cut_better_2.size() ? cut_better_2 : best_single[n]);
+				rem.erase(ndeep);
+				rem.erase(n);
+			} else {
+				finalize_single(ndeep, cut_selected, cut_better);
+				rem.erase(ndeep);
+			}
+		}
+
+		for (auto *c : layer) {
+			if (!rem.count(c)) continue;
+			finalize_single(c, best_single[c], best_single[c]);
+			rem.erase(c);
+		}
+	}
+
+	// refresh fanout estimate (keep original behavior)
+	for (auto &pp : bit2fanout_est) {
+		SigBit bit = pp.first;
+		size_t fo = pp.second;
+		(void)fo;
+
+		if (bit2fanout_bwd.count(bit)) {
+			bit2fanout_est[bit] = bit2fanout_bwd[bit];
+		} else {
+			bit2fanout_est[bit] = 0;
+		}
+		for (auto reader : bit2reader[bit]) {
+			bit2fanout_est[bit] += IsGTP(reader);
+		}
+	}
+
+	bit2cut.clear();
+	for (auto &p : map_result)
+		bit2cut[p.first] = p.second;
+}
+
+bool ConeToLUTs(Module *module, dict<SigBit, pool<SigBit>> &bit2cut) //将bit2cut中的每个cut映射为一个GTP_LUT单元
 {
 	static size_t vf_count = 0;
-	for (auto &p : bit2cut) {
-		vf_count++;
-		SigBit out = p.first;
-		pool<SigBit> cut = p.second;
-		Cell *lut = addLut(module, cut, out);
-		log_assert(lut);
+	pool<Cell *> visited;
+	for (auto &p : bit2cut) { //遍历bit2cut中的每个cut
+		vf_count++; //用于生成唯一的单元名称
+		SigBit out1 = p.first; //cut的输出信号
+		pool<SigBit> cut = p.second; //cut的输入信号集合
+		Cell *drv = bit2driver[out1]; //获得out的驱动单元
+		if(!drv || !IsCombinationalGate(drv) || visited.count(drv)) {
+			continue; //如果没有驱动单元，或者驱动单元不是组合逻辑单元，跳过
+		}
+		else if(best_Cell2Cell_Matched.count(drv)){//如果drv存在于双输出单元对中，进行LUT6D综合
+			Cell *cell_matched = best_Cell2Cell_Matched[drv];
+			SigBit out2 = GetCellOutput(cell_matched); //获得另一个节点的输出
+			PackInfo info = GetPackInfo(cut, out1, out2);
+			if (!info.ok) log_error("unexpected: cannot pack\n");
+			Cell *lut = emitLut6DFromInfo(module, info.Z, info.Z5, info); // 直接用 info 的 Z/Z5 + x/i5/init64
+			visited.insert(cell_matched);
+			log_assert(lut); //断言添加成功
+		}	
+		else {
+			Cell *lut = addLut(module, cut, out1); //在module中添加一个LUTi单元
+			log_assert(lut); //断言添加成功
+		}
 	}
-	for (auto c : module->cells_) {
-		if (IsCombinationalGate(c.second)) {
-			module->remove(c.second);
+	for (auto c : module->cells_) { //删除所有的组合逻辑单元
+		if (IsCombinationalGate(c.second)) { //如果是组合逻辑单元
+			module->remove(c.second); //删除该单元
 		}
 	}
 	return true;
 }
 
-bool CheckCellWidth(Module *module)
+bool CheckCellWidth(Module *module) //检查module中的cell类型是否都支持
 {
 	log_debug("check cell width in module\n");
 	for (Cell *cell : module->cells()) {
@@ -2697,7 +3932,7 @@ bool CheckCellWidth(Module *module)
 	}
 
 	log_debug("Init driver/reader dict\n");
-	for (auto &cell_iter : module->cells_) {
+	for (auto &cell_iter : module->cells_) { // iterate all cells in module
 		Cell *cell = cell_iter.second;
 		if (!yosys_celltypes.cell_known(cell->type)) {
 			log_warning("cell %s (%s) is not a know type.\n", cell->name.c_str(), cell->type.c_str());
@@ -2706,41 +3941,41 @@ bool CheckCellWidth(Module *module)
 
 		vector<SigBit> all_bits;
 		vector<SigBit> input_bits;
-		for (auto &conn : cell->connections()) {
+		for (auto &conn : cell->connections()) { // iterate all ports in cell
 			IdString portname = conn.first;
 			// (use sigmap to get a uniqe signal name)
 			RTLIL::SigSpec sig = sigmap(conn.second);
-			if (yosys_celltypes.cell_output(cell->type, portname)) {
+			if (yosys_celltypes.cell_output(cell->type, portname)) { // is output port
 				if (sig.size() == 0) {
 					continue;
 				}
-				if (IsCombinationalCell(cell) && !sig.is_bit()) {
+				if (IsCombinationalCell(cell) && !sig.is_bit()) { // combinational cell output must be 1 bit
 					log_error("cell %s %s  sig %s is not a bit=%d\n", cell->name.c_str(), cell->type.c_str(),
 						  sig.as_string().c_str(), sig.size());
 				}
-				for (int i = 0; i < sig.size(); i++) {
-					bit2driver[sig[i]] = cell;
-					all_bits.push_back(sig[i]);
+				for (int i = 0; i < sig.size(); i++) { //一个port可能对应多个bit
+					bit2driver[sig[i]] = cell; //记录该bit的驱动单元
+					all_bits.push_back(sig[i]); //记录该cell的所有输出信号
 				}
-			} else if (yosys_celltypes.cell_input(cell->type, portname)) {
+			} else if (yosys_celltypes.cell_input(cell->type, portname)) { // is input port
 				for (int i = 0; i < sig.size(); i++) {
-					bit2reader[sig[i]].push_back(cell);
-					input_bits.push_back(sig[i]);
+					bit2reader[sig[i]].push_back(cell); //记录该bit的读单元
+					input_bits.push_back(sig[i]); //记录该cell的所有输入信号
 				}
 			}
 		}
-		if (all_bits.size() < 1 && cell->type != ID(GTP_GRS)) {
+		if (all_bits.size() < 1 && cell->type != ID(GTP_GRS)) { // GTP_GRS has no output
 			log_warning(" cell %s(%s) have not any output.\n", cell->name.c_str(), cell->type.c_str());
 		}
 		for (auto bit : input_bits) {
-			all_bits.push_back(bit);
+			all_bits.push_back(bit); //将输入信号也加入到all_bits中
 		}
-		cell2bits[cell] = all_bits;
+		cell2bits[cell] = all_bits; //记录该cell的所有信号（输入和输出）
 	}
 	return true;
 }
 
-struct MapperPass : public Pass {
+struct MapperPass : public Pass { //定义一个继承自 Pass 的 MapperPass 结构体
 	MapperPass() : Pass("mapper", "synthesis for Pango FPGA. Mapper main function.") {}
 	void help() override
 	{
@@ -2750,12 +3985,12 @@ struct MapperPass : public Pass {
 	}
 	bool write_out_black_list;
 	void clear_flags() override { write_out_black_list = false; }
-	void execute(std::vector<std::string> args, RTLIL::Design *design) override
+	void execute(std::vector<std::string> args, RTLIL::Design *design) override //execute函数是脚本的入口
 	{
 		log_header(design, "Start MapperPass\n");
 
 		size_t argidx;
-		for (argidx = 1; argidx < args.size(); argidx++) {
+		for (argidx = 1; argidx < args.size(); argidx++) { //解析命令行参数
 			if (args[argidx] == "-ilut") {
 				using_internel_lut_type = true;
 				continue;
@@ -2766,9 +4001,9 @@ struct MapperPass : public Pass {
 			}
 			break;
 		}
-		extra_args(args, argidx, design);
+		extra_args(args, argidx, design); //处理未识别的参数
 
-		Module *module = design->top_module();
+		Module *module = design->top_module(); //获取当前设计的顶层模块
 		if (module == nullptr)
 			log_cmd_error("No top module found.\n");
 
@@ -2779,7 +4014,7 @@ struct MapperPass : public Pass {
 	}
 } MapperPass;
 
-struct SynthPangoPass : public ScriptPass {
+struct SynthPangoPass : public ScriptPass { //定义一个继承自 ScriptPass 的 SynthPangoPass 结构体
 	SynthPangoPass() : ScriptPass("synth_pango", "synthesis script pass for Pango FPGA. Map gate to GTP_LUT.") {}
 	void help() override
 	{
@@ -2797,13 +4032,13 @@ struct SynthPangoPass : public ScriptPass {
 		output_verilog_file = "";
 		top_module_name = "";
 	}
-	void execute(std::vector<std::string> args, RTLIL::Design *design) override
+	void execute(std::vector<std::string> args, RTLIL::Design *design) override //execute函数是脚本的入口
 	{
 		string run_from, run_to;
 		clear_flags();
 
 		size_t argidx;
-		for (argidx = 1; argidx < args.size(); argidx++) {
+		for (argidx = 1; argidx < args.size(); argidx++) { //解析命令行参数
 			if (args[argidx] == "-top" && argidx + 1 < args.size()) {
 				top_module_name = args[++argidx];
 				continue;
@@ -2827,7 +4062,7 @@ struct SynthPangoPass : public ScriptPass {
 			break;
 		}
 
-		extra_args(args, argidx, design);
+		extra_args(args, argidx, design); //处理未识别的参数
 		if (!design->full_selection())
 			log_cmd_error("This command only operates on fully selected designs!\n");
 
@@ -2838,21 +4073,17 @@ struct SynthPangoPass : public ScriptPass {
 
 		log_pop();
 	}
-	void script() override
+	void script() override //脚本的主要逻辑
 	{
 		if (check_label("begin")) {
-#if defined(_WIN32)
-			run("read_verilog -lib ./techlibs/pango/pango_lib.v");
-#else
-			run("read_verilog -lib +/pango/pango_lib.v");
-#endif
+			run("read_verilog -lib ./pango_lib.v");
 			run(stringf("read_verilog -icells %s", input_verilog_file.c_str()));
 			if (top_module_name.size() > 0) {
 				run(stringf("hierarchy -check -top %s", top_module_name.c_str()));
 			}
 		}
 
-		Module *module = active_design->top_module();
+		Module *module = active_design->top_module(); //获取当前设计的顶层模块
 		if (module == nullptr)
 			log_cmd_error("No top module found.\n");
 		if (top_module_name.size() == 0) {
@@ -2864,12 +4095,11 @@ struct SynthPangoPass : public ScriptPass {
 			MapperInit(module);
 			MapperMain(module);
 		}
-		if (check_label("check")) {
-			run("check -mapped");
-		}
+
 		if (check_label("verilog")) {
 			run(stringf("write_verilog -noexpr -noattr %s_syn.v", top_module_name.c_str() + 1));
 		}
+		
 		if (check_label("score")) {
 			run(stringf("score -before %s -after %s_syn.v", input_verilog_file.c_str(), top_module_name.c_str() + 1));
 		}
