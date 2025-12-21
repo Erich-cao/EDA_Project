@@ -61,43 +61,34 @@
 
 ---
 
-## GlobalDualCutMapping v2（论文3思想的工程化落地）
+## GlobalDualCutMapping v2
 
 **旧版**：逐点（cell-by-cell）从 PO 反推，围绕当前节点扫邻域 + 枚举邻域 cuts，贪心找配对。  
-**新版（v2）**：按“同深度 layer”批处理，并用 **三段式（+回退）** 在一层内尽可能完成稳定的 pairing，再推进下一层。
+**新版（v2）**：按“同深度 layer”批处理，在一层内尽可能完成稳定的 pairing，再推进下一层。
 
 ### v2 的 4 个阶段（同一 layer 内执行）
 
 对每个 layer（深度相同的一批节点），维护 `rem` 为尚未映射/尚未配对的节点集合：
 
-#### PASS-1：Side-fanout / cone 内配对（高性价比优先吃掉）
+#### PASS-1：Side-fanout / cone 内配对（高性价比优先配队）
 - 对每个 `a ∈ rem`，取其 `best_single_cut` 及对应 cone（`cell2K_single_cuts[a][cut]`）
 - 在 cone 中寻找同层候选 `b ∈ rem`，若 `CanPackLUT6D_Fast(cut, outa, outb)` 成立，则可用同一 cut 直接形成 LUT6D
 - 将所有候选 `(a,b)` 按 `CutScore` 排序（双输出优先、深度优先、pins/af 次之），贪心落地、避免冲突
 
-> 对齐论文3的“interconnection/side-fanout 驱动的第二输出选择”思想（文献 3）。
-
 #### PASS-2：同层 identical-input merge（CutKey 分桶）
 - 将 `best_single_cut` 转为 `CutKey`（对 ≤6 个输入 SigBit 排序并编码）
 - 同 key 的节点进入同一 bucket，在 bucket 内两两尝试配对（可 pack 即落地）
-
-> 这是论文3强调的“同层 cut 输入相同，可稳定合并为双输出”的关键收益点（文献 3）。
 
 #### PASS-3：Runtime expansion（Top-K dual cuts 分桶配对）
 - 对每个 `a ∈ rem`，从 `cell2K_dual_cuts[a]` 中按 depth/pins/af 选 Top-K（典型 K=24）
 - 将这些 dual cuts 同样转成 `CutKey`，在桶内优先配对
 - 这一步显著提高“原本 best_cut 不匹配”的节点的 LUT6D 命中率
 
-> 对齐论文3的“runtime multi-output cut generation/expansion”精神（文献 3），但用“Top-K cut + bucket”实现，避免 BFS 枚举爆炸。
+> 用“Top-K cut + bucket”实现，避免 BFS 枚举爆炸。
 
 #### PASS-3b：邻域回退（仅对少量残余节点）
 - 对仍在 `rem` 的少量节点，使用 `GetDownwardNeighbors()` 扫局部邻域，再进行 `CutMerging + CanPack` 尝试
 - 由于大部分节点已在 PASS-1/2/3 被处理，这个最贵的搜索只作用在小集合上
-
-### 为什么 v2 更稳？
-- “同层批处理”减少了旧版逐点贪心的抢占效应（A 先处理把 B 抢走导致全局更差）
-- “分桶”把大量无效比较变成哈希聚类（同输入/同 cutkey 的候选自然更可 pack）
-- “Top-K 扩展”让可配对候选池更充分，但把枚举规模限制在常数 K
 
 ---
 
@@ -114,6 +105,7 @@
 
 ### 常用可调参数（在代码中通常是常量/局部变量）
 
+- `MAXMAX_INTERATIONS`： 迭代次数
 - `TOPK_ENUM`：PASS-3 Top-K dual cuts 的 K（例如 16/24/32）
 - `NEI_DEPTH`：回退邻域搜索深度上限（例如 6~10）
 - `LAYER_EPS`：layer 分组深度容差（整数 depth 时可用很小阈值）
@@ -147,7 +139,6 @@
 
 ## 最新实验结果（v2 / 已改 vs original）
 
-> 注：design_207 的 pins 你曾输出两次；下表默认使用最后一次的 `810746`。
 
 | design | cost（new / orig） | max_level（new / orig） | LUT（new / orig） | pins（new / orig） |
 |---:|---:|---:|---:|---:|
@@ -215,5 +206,5 @@ equiv_status -assert equiv
 
 - 文献 1：Heuristics for Area Minimization in LUT-Based FPGA Technology Mapping
 - 文献 2：Dual-Output LUT Merging during FPGA Technology Mapping
-- 文献 3：An Efficient Multi-Output LUT Mapping Technique for Field-Programmable Gate Arrays（论文3）
+- 文献 3：An Efficient Multi-Output LUT Mapping Technique for Field-Programmable Gate Arrays
 - Yosys Pass / ScriptPass 机制
